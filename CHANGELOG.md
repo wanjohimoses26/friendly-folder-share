@@ -7,6 +7,8 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+## [2.7.3] - 2026-12-07
+
 ### Fixed
 - Phone & cross-network `sharer.local` discovery: `MdnsResponder` now handles RFC 6762 Legacy Unicast queries (`txid` + Question section + direct unicast reply when queried from ephemeral ports), joins multicast across all active LAN/hotspot interfaces, sets `IP_MULTICAST_IF` per interface, responds cleanly to IPv6/HTTPS queries with NODATA and `_http._tcp.local` DNS-SD service discovery, and cooperates with Avahi (`avahi-publish`) on Linux and Bonjour (`dns-sd`) on macOS.
 - Offline QR reliability: offline QR codes now encode the direct Wi-Fi IP (`http://192.168.x.x/...`) while displaying `http://sharer.local` beside it so phones with Private DNS or AP isolation still connect when scanning.
