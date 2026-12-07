@@ -7,6 +7,8 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-07
+
 ### Fixed
 - Cross-platform setup & OS support: automatic Tkinter setup now supports Arch/Manjaro (`pacman -S tk`), Fedora/RHEL (`dnf`/`yum`), Debian/Ubuntu (`apt-get update` + `python3-tk`), openSUSE (`zypper`), Alpine (`apk`), Void (`xbps-install`), and Homebrew macOS (`python-tk`), with graphical `pkexec` elevation when launched outside a terminal.
 - Windows reliability: safe handling when launched via `pythonw.exe` without a console, Per-Monitor DPI sharpness, `WM_SETTINGCHANGE` PATH broadcast for the `sharer` command, UTF-8 decoding for `cloudflared` output, and ARM64/32-bit `cloudflared` asset mapping.
