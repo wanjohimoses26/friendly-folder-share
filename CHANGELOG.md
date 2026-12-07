@@ -7,6 +7,11 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+### Fixed
+- Update notifications: fixed the update banner packing at the bottom of the window instead of at the top above the folder controls, and added a popup update notification dialog with release notes and Update / Remind later / Skip buttons.
+
+min_version: 2.7.2
+
 ## [2.7.1] - 2026-12-07
 
 ### Fixed

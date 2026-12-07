@@ -3007,6 +3007,10 @@ class App:
         self.device_poll_job = None
         self.pending_release = None
         self.update_banner = None
+        self.update_popup = None
+        self._popup_shown_version = ""
+        self.main_canvas = None
+        self.folder_row = None
         self.main_container = None
         self._wrap_labels: list[tuple[ttk.Label, int]] = []
         self.folder: Path | None = None
@@ -3196,6 +3200,7 @@ class App:
         container.pack(fill="both", expand=True)
         self.main_container = container
         canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0)
+        self.main_canvas = canvas
         vbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         canvas.pack(side="left", fill="both", expand=True)
@@ -3239,6 +3244,7 @@ class App:
 
         folder_row = ttk.Frame(outer)
         folder_row.pack(fill="x", pady=(0, 12))
+        self.folder_row = folder_row
         self.choose_button = ttk.Button(folder_row, text="Choose folder…", command=self.choose_folder)
         self.choose_button.pack(side="left")
         self.folder_label = self._register_wrap(ttk.Label(folder_row, text="No folder selected"), 220)
@@ -3376,7 +3382,7 @@ class App:
     def _update_check_worker(self):
         release = fetch_latest_release()
         if release:
-            self.ui(self._show_update_banner, release)
+            self.ui(self._show_update_banner, release, True)
 
     def _skipped_version(self) -> str:
         try:
@@ -3384,35 +3390,92 @@ class App:
         except OSError:
             return ""
 
-    def _show_update_banner(self, release):
+    def _show_update_banner(self, release, show_popup: bool = False):
         self.pending_release = release
         if release["version"] == self._skipped_version() and not release.get("critical"):
             return
         if self.server:
             self.status_var.set(f"Update {release['version']} is ready. It can be installed after sharing stops.")
             return
-        if not self.update_banner or self.update_banner.winfo_ismapped():
+        if self.update_banner and not self.update_banner.winfo_ismapped():
+            for child in self.update_banner.winfo_children():
+                child.destroy()
+            urgent = release.get("critical") or (release.get("min_version") and version_tuple(APP_VERSION) < version_tuple(release["min_version"]))
+            title = f"Please update to keep sharing safely (version {release['version']})" if urgent else f"A new version ({release['version']}) is available."
+            self._register_wrap(ttk.Label(self.update_banner, text=title, font=("TkDefaultFont", 11, "bold")), 120).pack(anchor="w")
+            if release.get("notes"):
+                notes = tk.Text(self.update_banner, height=5, wrap="word", fg=self._text_fg, bg=self._text_bg, relief="flat")
+                notes.insert("1.0", "What's new:\n" + release["notes"][:1500])
+                notes.config(state="disabled")
+                notes.pack(fill="x", pady=(6, 6))
+            buttons = ttk.Frame(self.update_banner)
+            buttons.pack(anchor="e")
+            ttk.Button(buttons, text="Update now", style="Accent.TButton", command=self.update_now).pack(side="left", padx=(0, 6))
+            if not release.get("critical"):
+                ttk.Button(buttons, text="Remind me later", command=self.hide_update_banner).pack(side="left", padx=(0, 6))
+                ttk.Button(buttons, text="Skip this version", command=self.skip_update).pack(side="left")
+            if self.folder_row and self.folder_row.winfo_exists():
+                self.update_banner.pack(fill="x", pady=(0, 12), before=self.folder_row)
+            else:
+                self.update_banner.pack(fill="x", pady=(0, 12))
+            if self.main_canvas and self.main_canvas.winfo_exists():
+                self.main_canvas.yview_moveto(0)
+        if show_popup and release["version"] != self._popup_shown_version:
+            self._popup_shown_version = release["version"]
+            self._show_update_popup(release)
+
+    def _show_update_popup(self, release):
+        if self.update_popup and self.update_popup.winfo_exists():
+            self.update_popup.deiconify()
+            self.update_popup.lift()
             return
-        for child in self.update_banner.winfo_children():
-            child.destroy()
+        popup = self.update_popup = tk.Toplevel(self.window)
+        popup.title(f"Update available · {APP_TITLE}")
+        popup.transient(self.window)
+        frame = ttk.Frame(popup, padding=20)
+        frame.pack(fill="both", expand=True)
         urgent = release.get("critical") or (release.get("min_version") and version_tuple(APP_VERSION) < version_tuple(release["min_version"]))
-        title = f"Please update to keep sharing safely (version {release['version']})" if urgent else f"A new version ({release['version']}) is available."
-        self._register_wrap(ttk.Label(self.update_banner, text=title, font=("TkDefaultFont", 11, "bold")), 120).pack(anchor="w")
+        heading = f"Version {release['version']} is ready (please update)" if urgent else f"Friendly Folder Share {release['version']} is available"
+        ttk.Label(frame, text=heading, font=("TkDefaultFont", 14, "bold"), wraplength=460).pack(anchor="w")
+        ttk.Label(frame, text=f"You are currently running version {APP_VERSION}.", foreground="#5c6c82").pack(anchor="w", pady=(4, 10))
         if release.get("notes"):
-            notes = tk.Text(self.update_banner, height=5, wrap="word", fg=self._text_fg, bg=self._text_bg, relief="flat")
-            notes.insert("1.0", "What's new:\n" + release["notes"][:1500])
+            notes = tk.Text(frame, height=8, width=58, wrap="word", fg=self._text_fg, bg=self._text_bg, relief="solid", borderwidth=1)
+            notes.insert("1.0", release["notes"][:2000])
             notes.config(state="disabled")
-            notes.pack(fill="x", pady=(6, 6))
-        buttons = ttk.Frame(self.update_banner)
-        buttons.pack(anchor="e")
-        ttk.Button(buttons, text="Update now", style="Accent.TButton", command=self.update_now).pack(side="left", padx=(0, 6))
+            notes.pack(fill="both", expand=True, pady=(0, 12))
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x")
+
+        def do_update():
+            self._close_update_popup()
+            self.update_now()
+
+        def do_later():
+            self._close_update_popup()
+            self.hide_update_banner()
+
+        def do_skip():
+            self._close_update_popup()
+            self.skip_update()
+
+        ttk.Button(btn_row, text="Update now", style="Accent.TButton", command=do_update).pack(side="right")
         if not release.get("critical"):
-            ttk.Button(buttons, text="Remind me later", command=self.hide_update_banner).pack(side="left", padx=(0, 6))
-            ttk.Button(buttons, text="Skip this version", command=self.skip_update).pack(side="left")
-        self.update_banner.pack(fill="x", pady=(0, 12))
+            ttk.Button(btn_row, text="Remind me later", command=do_later).pack(side="right", padx=(0, 8))
+            ttk.Button(btn_row, text="Skip this version", command=do_skip).pack(side="left")
+        popup.protocol("WM_DELETE_WINDOW", self._close_update_popup)
+        popup.lift()
+
+    def _close_update_popup(self):
+        if self.update_popup:
+            try:
+                self.update_popup.destroy()
+            except tk.TclError:
+                pass
+            self.update_popup = None
 
     def hide_update_banner(self):
         self.update_banner.pack_forget()
+        self._close_update_popup()
 
     def skip_update(self):
         if self.pending_release:
@@ -3434,8 +3497,9 @@ class App:
         if release:
             if release["version"] == self._skipped_version():
                 UPDATE_SKIPPED_PATH.unlink(missing_ok=True)
+            self._popup_shown_version = ""
             self.status_var.set(f"Version {release['version']} is available.")
-            self._show_update_banner(release)
+            self._show_update_banner(release, show_popup=True)
         else:
             self.status_var.set(f"Version {APP_VERSION} · Up to date ✓ (or the update server could not be reached)")
 
@@ -3881,7 +3945,7 @@ class App:
         self.stop_button.config(state="disabled")
         self._on_password_edit()
         if self.pending_release:
-            self._show_update_banner(self.pending_release)
+            self._show_update_banner(self.pending_release, show_popup=True)
 
     def close(self):
         if getattr(self, "_pump_job", None) is not None:
