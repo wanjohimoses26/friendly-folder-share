@@ -1461,23 +1461,31 @@ class ShareState:
 
 
 class MdnsResponder:
-    """Zero-dependency mDNS responder so same-Wi-Fi devices can visit sharer.local."""
+    """Zero-dependency mDNS + DNS-SD responder so same-Wi-Fi devices can visit sharer.local."""
 
     MULTICAST_IP = "224.0.0.251"
     PORT = 5353
+    SERVICE_TYPE = "_http._tcp.local"
+    SERVICE_ENUM = "_services._dns-sd._udp.local"
 
     def __init__(self, hostname: str = "sharer.local"):
         self.hostname = hostname.rstrip(".").lower()
         self.ip = ""
+        self.ips: list[str] = []
+        self.http_port = 80
         self.sock: socket.socket | None = None
         self.running = False
         self.thread: threading.Thread | None = None
+        self._helper_proc: subprocess.Popen | None = None
+        self.service_instance = f"friendly-folder-share.{self.SERVICE_TYPE}"
 
     @staticmethod
     def _encode_name(name: str) -> bytes:
         out = bytearray()
         for label in name.rstrip(".").split("."):
-            encoded = label.encode("ascii")
+            if not label:
+                continue
+            encoded = label.encode("utf-8", "ignore")[:63]
             out.append(len(encoded))
             out.extend(encoded)
         out.append(0)
@@ -1513,12 +1521,13 @@ class MdnsResponder:
             offset += length
         return None
 
-    def parse_queries(self, packet: bytes) -> list[tuple[str, int, int]]:
+    def _parse_query_details(self, packet: bytes) -> tuple[bytes, list[tuple[str, int, int]]]:
         if len(packet) < 12:
-            return []
+            return b"\x00\x00", []
+        txid = packet[0:2]
         flags, qdcount = struct.unpack(">HH", packet[2:6])
         if flags & 0x8000:
-            return []  # ignore responses
+            return txid, []  # ignore responses
         offset = 12
         queries: list[tuple[str, int, int]] = []
         for _ in range(qdcount):
@@ -1529,18 +1538,110 @@ class MdnsResponder:
             qtype, qclass = struct.unpack(">HH", packet[offset:offset + 4])
             offset += 4
             queries.append((name, qtype, qclass))
+        return txid, queries
+
+    def parse_queries(self, packet: bytes) -> list[tuple[str, int, int]]:
+        _, queries = self._parse_query_details(packet)
         return queries
 
-    def build_response(self, ip: str, ttl: int = 120) -> bytes:
-        qname = self._encode_name(self.hostname)
-        header = struct.pack(">HHHHHH", 0, 0x8400, 0, 1, 0, 0)
-        answer = qname + struct.pack(">HHIH", 1, 0x8001, ttl, 4) + socket.inet_aton(ip)
-        return header + answer
+    @staticmethod
+    def _rr(name_bytes: bytes, rtype: int, rclass: int, ttl: int, rdata: bytes) -> bytes:
+        return name_bytes + struct.pack(">HHIH", rtype, rclass, ttl, len(rdata)) + rdata
 
-    def start(self, ip: str) -> bool:
-        if not ip or ip.startswith("127."):
+    def _srv_rdata(self) -> bytes:
+        return struct.pack(">HHH", 0, 0, self.http_port) + self._encode_name(self.hostname)
+
+    @staticmethod
+    def _txt_rdata() -> bytes:
+        entry = b"path=/"
+        return bytes([len(entry)]) + entry
+
+    def build_response(self, ip: str, ttl: int = 120, txid: bytes = b"\x00\x00", question: bytes = b"", cache_flush: bool = True, empty: bool = False) -> bytes:
+        qname = self._encode_name(self.hostname)
+        qdcount = 1 if question else 0
+        ancount = 0 if empty else 1
+        header = txid + struct.pack(">HHHHH", 0x8400, qdcount, ancount, 0, 0)
+        if empty:
+            return header + question
+        rr_class = 0x8001 if cache_flush else 0x0001
+        answer = self._rr(qname, 1, rr_class, ttl, socket.inet_aton(ip))
+        return header + question + answer
+
+    def build_service_response(self, ip: str, ttl: int = 120, txid: bytes = b"\x00\x00", question: bytes = b"", cache_flush: bool = True, enum_only: bool = False) -> bytes:
+        rr_flush = 0x8001 if cache_flush else 0x0001
+        rr_shared = 0x0001
+        qdcount = 1 if question else 0
+        if enum_only:
+            ptr = self._rr(self._encode_name(self.SERVICE_ENUM), 12, rr_shared, ttl, self._encode_name(self.SERVICE_TYPE))
+            return txid + struct.pack(">HHHHH", 0x8400, qdcount, 1, 0, 0) + question + ptr
+        ptr = self._rr(self._encode_name(self.SERVICE_TYPE), 12, rr_shared, ttl, self._encode_name(self.service_instance))
+        srv = self._rr(self._encode_name(self.service_instance), 33, rr_flush, ttl, self._srv_rdata())
+        txt = self._rr(self._encode_name(self.service_instance), 16, rr_flush, ttl, self._txt_rdata())
+        a_rec = self._rr(self._encode_name(self.hostname), 1, rr_flush, ttl, socket.inet_aton(ip))
+        return txid + struct.pack(">HHHHH", 0x8400, qdcount, 1, 0, 3) + question + ptr + srv + txt + a_rec
+
+    def _select_ip_for(self, peer_ip: str) -> str:
+        if len(self.ips) <= 1:
+            return self.ip
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((peer_ip, 9))
+                route_ip = probe.getsockname()[0]
+                if route_ip in self.ips:
+                    return route_ip
+        except OSError:
+            pass
+        peer_prefix = peer_ip.rsplit(".", 1)[0]
+        for candidate in self.ips:
+            if candidate.rsplit(".", 1)[0] == peer_prefix:
+                return candidate
+        return self.ip
+
+    def _start_system_daemon_helper(self, ip: str) -> bool:
+        try:
+            system = platform.system().lower()
+            kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            if system == "darwin" and shutil.which("dns-sd"):
+                self._helper_proc = subprocess.Popen(
+                    ["dns-sd", "-P", "Friendly Folder Share", "_http._tcp", "local", str(self.http_port), self.hostname, ip],
+                    **kwargs,
+                )
+            elif system == "linux" and Path("/run/avahi-daemon/socket").exists() and shutil.which("avahi-publish"):
+                self._helper_proc = subprocess.Popen(
+                    ["avahi-publish", "-a", "-R", self.hostname, ip],
+                    **kwargs,
+                )
+            else:
+                return False
+            time.sleep(0.15)
+            if self._helper_proc.poll() is not None:
+                self._helper_proc = None
+                return False
+            return True
+        except OSError:
+            self._helper_proc = None
             return False
-        self.ip = ip
+
+    def start(self, ip_or_ips: str | list[str] | tuple[str, ...], http_port: int = 80) -> bool:
+        candidates = [ip_or_ips] if isinstance(ip_or_ips, str) else list(ip_or_ips)
+        clean_ips: list[str] = []
+        for candidate in candidates:
+            candidate = (candidate or "").strip()
+            if not candidate or candidate.startswith("127."):
+                continue
+            try:
+                socket.inet_aton(candidate)
+            except OSError:
+                continue
+            if candidate not in clean_ips:
+                clean_ips.append(candidate)
+        if not clean_ips:
+            return False
+        self.ips = clean_ips
+        self.ip = clean_ips[0]
+        self.http_port = int(http_port) or 80
+
+        helper_ok = self._start_system_daemon_helper(self.ip)
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1550,12 +1651,25 @@ class MdnsResponder:
                 except OSError:
                     pass
             sock.bind(("", self.PORT))
-            mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_IP), socket.inet_aton("0.0.0.0"))
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            joined = 0
+            for iface_ip in self.ips:
+                try:
+                    mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_IP), socket.inet_aton(iface_ip))
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                    joined += 1
+                except OSError:
+                    pass
+            if joined == 0:
+                mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_IP), socket.inet_aton("0.0.0.0"))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            except OSError:
+                pass
             sock.settimeout(0.5)
         except OSError:
-            return False
+            return helper_ok
         self.sock = sock
         self.running = True
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -1563,34 +1677,118 @@ class MdnsResponder:
         self._announce(ttl=120)
         return True
 
+    def _send_multicast(self, packet: bytes, iface_ip: str) -> None:
+        if not self.sock:
+            return
+        try:
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface_ip))
+        except OSError:
+            pass
+        self.sock.sendto(packet, (self.MULTICAST_IP, self.PORT))
+
     def _announce(self, ttl: int = 120) -> None:
-        if self.sock and self.ip:
+        if not self.sock or not self.ips:
+            return
+        for iface_ip in self.ips:
             try:
-                self.sock.sendto(self.build_response(self.ip, ttl=ttl), (self.MULTICAST_IP, self.PORT))
+                self._send_multicast(self.build_response(iface_ip, ttl=ttl), iface_ip)
+                self._send_multicast(self.build_service_response(iface_ip, ttl=ttl), iface_ip)
             except OSError:
                 pass
 
     def _serve(self) -> None:
+        last_announce = time.monotonic()
+        burst_delays = [0.25, 1.0]
         while self.running and self.sock:
+            now = time.monotonic()
+            if burst_delays and now - last_announce >= burst_delays[0]:
+                burst_delays.pop(0)
+                self._announce(ttl=120)
+                last_announce = time.monotonic()
+            elif not burst_delays and now - last_announce >= 25.0:
+                self._announce(ttl=120)
+                last_announce = time.monotonic()
             try:
                 data, addr = self.sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError:
                 break
-            for name, qtype, qclass in self.parse_queries(data):
-                if name == self.hostname and qtype in (1, 255) and (qclass & 0x7FFF) in (1, 255):
-                    packet = self.build_response(self.ip, ttl=120)
+            txid, queries = self._parse_query_details(data)
+            if not queries:
+                continue
+            legacy_unicast = addr[1] != self.PORT
+            reply_ip = self._select_ip_for(addr[0])
+            host_queries = [(n, qt, qc) for n, qt, qc in queries if n == self.hostname and (qc & 0x7FFF) in (1, 255)]
+            if host_queries:
+                a_match = next(((n, qt, qc) for n, qt, qc in host_queries if qt in (1, 255)), None)
+                if a_match:
+                    n, qt, qc = a_match
+                    if legacy_unicast:
+                        q_bytes = self._encode_name(n) + struct.pack(">HH", qt, qc & 0x7FFF)
+                        pkt = self.build_response(reply_ip, ttl=10, txid=txid, question=q_bytes, cache_flush=False)
+                        try:
+                            self.sock.sendto(pkt, addr)
+                        except OSError:
+                            pass
+                    else:
+                        pkt = self.build_response(reply_ip, ttl=120)
+                        try:
+                            self._send_multicast(pkt, reply_ip)
+                            if qc & 0x8000:
+                                self.sock.sendto(pkt, addr)
+                        except OSError:
+                            pass
+                else:
+                    # Polite NODATA reply for AAAA/HTTPS so dual-stack phones don't stall waiting for IPv6
+                    n, qt, qc = host_queries[0]
+                    if qt in (28, 65):
+                        q_bytes = self._encode_name(n) + struct.pack(">HH", qt, qc & 0x7FFF) if legacy_unicast else b""
+                        pkt = self.build_response(reply_ip, ttl=10, txid=txid if legacy_unicast else b"\x00\x00", question=q_bytes, empty=True)
+                        try:
+                            if legacy_unicast:
+                                self.sock.sendto(pkt, addr)
+                            elif qc & 0x8000:
+                                self.sock.sendto(pkt, addr)
+                        except OSError:
+                            pass
+            for n, qt, qc in queries:
+                if (qc & 0x7FFF) not in (1, 255):
+                    continue
+                if n in (self.SERVICE_TYPE, self.SERVICE_ENUM, self.service_instance) and qt in (12, 16, 33, 255):
+                    enum_only = n == self.SERVICE_ENUM
+                    q_bytes = (self._encode_name(n) + struct.pack(">HH", qt, qc & 0x7FFF)) if legacy_unicast else b""
+                    pkt = self.build_service_response(
+                        reply_ip,
+                        ttl=10 if legacy_unicast else 120,
+                        txid=txid if legacy_unicast else b"\x00\x00",
+                        question=q_bytes,
+                        cache_flush=not legacy_unicast,
+                        enum_only=enum_only,
+                    )
                     try:
-                        self.sock.sendto(packet, (self.MULTICAST_IP, self.PORT))
-                        if qclass & 0x8000:
-                            self.sock.sendto(packet, addr)
+                        if legacy_unicast:
+                            self.sock.sendto(pkt, addr)
+                        else:
+                            self._send_multicast(pkt, reply_ip)
+                            if qc & 0x8000:
+                                self.sock.sendto(pkt, addr)
                     except OSError:
                         pass
                     break
 
     def stop(self) -> None:
         self.running = False
+        if self._helper_proc:
+            try:
+                self._helper_proc.terminate()
+                self._helper_proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._helper_proc.kill()
+                except OSError:
+                    pass
+            self._helper_proc = None
         if self.sock:
             self._announce(ttl=0)
             try:
@@ -1598,6 +1796,75 @@ class MdnsResponder:
             except OSError:
                 pass
             self.sock = None
+
+
+def unprivileged_port_start() -> int | None:
+    """Return the lowest TCP port normal users may bind without root, when known."""
+    system = platform.system().lower()
+    if system == "windows":
+        return 0
+    if system == "darwin":
+        return 1024
+    try:
+        return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def port80_setup_plan(server_port: int = 8080, primary_ip: str = "", gui: bool = True) -> tuple[list[str], str]:
+    """Build an elevated OS command and fallback manual instructions to serve on port 80."""
+    system = platform.system().lower()
+    if system == "linux":
+        script = (
+            "printf 'net.ipv4.ip_unprivileged_port_start=80\\n' > /etc/sysctl.d/99-friendly-folder-share.conf; "
+            "sysctl -w net.ipv4.ip_unprivileged_port_start=80; "
+            "if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then "
+            "ufw allow 80/tcp >/dev/null 2>&1 || true; ufw allow 5353/udp >/dev/null 2>&1 || true; fi; "
+            "if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then "
+            "firewall-cmd --add-service=http >/dev/null 2>&1 || firewall-cmd --add-port=80/tcp >/dev/null 2>&1 || true; "
+            "firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || firewall-cmd --permanent --add-port=80/tcp >/dev/null 2>&1 || true; "
+            "firewall-cmd --add-service=mdns >/dev/null 2>&1 || firewall-cmd --add-port=5353/udp >/dev/null 2>&1 || true; "
+            "firewall-cmd --permanent --add-service=mdns >/dev/null 2>&1 || firewall-cmd --permanent --add-port=5353/udp >/dev/null 2>&1 || true; fi"
+        )
+        manual = (
+            "Run these commands in a terminal:\n"
+            "  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80\n"
+            "  echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-friendly-folder-share.conf"
+        )
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        if is_root:
+            return ["sh", "-c", script], manual
+        if gui and shutil.which("pkexec"):
+            return ["pkexec", "sh", "-c", script], manual
+        if shutil.which("sudo"):
+            return ["sudo", "sh", "-c", script], manual
+        return [], manual
+    if system == "darwin":
+        safe_port = int(server_port) if 1 <= int(server_port) <= 65535 else 8080
+        valid_ip = ""
+        try:
+            addr = ipaddress.IPv4Address((primary_ip or "").strip())
+            if not addr.is_loopback and not addr.is_unspecified:
+                valid_ip = str(addr)
+        except ValueError:
+            valid_ip = ""
+        rules = f"rdr pass on lo0 inet proto tcp from any to any port 80 -> 127.0.0.1 port {safe_port}\\n"
+        if valid_ip:
+            rules += f"rdr pass inet proto tcp from any to {valid_ip} port 80 -> {valid_ip} port {safe_port}\\n"
+        else:
+            rules += f"rdr pass inet proto tcp from any to any port 80 -> 127.0.0.1 port {safe_port}\\n"
+        pf_cmd = f"printf '{rules}' | pfctl -a com.apple/friendlyfoldershare -f - && (pfctl -E >/dev/null 2>&1 || true)"
+        manual = (
+            "Run this command in Terminal to forward port 80 to your local share:\n"
+            f"  printf '{rules}' | sudo pfctl -a com.apple/friendlyfoldershare -f - && sudo pfctl -E"
+        )
+        if gui and shutil.which("osascript"):
+            escaped = pf_cmd.replace("\\", "\\\\").replace('"', '\\"')
+            return ["osascript", "-e", f'do shell script "{escaped}" with administrator privileges'], manual
+        if shutil.which("sudo"):
+            return ["sudo", "sh", "-c", pf_cmd], manual
+        return [], manual
+    return [], "On Windows, port 80 works automatically unless another web server is already using it."
 
 
 def _tunnel_dns_ready(host: str) -> bool:
@@ -1743,7 +2010,14 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         if not origin:
             return True
         try:
-            return urlparse(origin).netloc.lower() == (self.headers.get("Host") or "").lower()
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            origin_parsed = urlparse(origin)
+            origin_netloc = origin_parsed.netloc.lower()
+            if origin_parsed.scheme == "http" and origin_netloc.endswith(":80"):
+                origin_netloc = origin_netloc[:-3]
+            if host_hdr.endswith(":80"):
+                host_hdr = host_hdr[:-3]
+            return origin_netloc == host_hdr
         except ValueError:
             return False
 
@@ -1952,7 +2226,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         host = self.server.server_address[0]  # type: ignore[attr-defined]
         if host in ("127.0.0.1", "::1"):
             return ""  # same-Wi-Fi access is switched off
-        port = self.server.server_address[1]  # type: ignore[attr-defined]
+        port = getattr(self.server, "public_port", None) or self.server.server_address[1]  # type: ignore[attr-defined]
         suffix = "" if port == 80 else f":{port}"
         return f"http://{local_ip()}{suffix}/"
 
@@ -3027,6 +3301,11 @@ class App:
         self.status_var = tk.StringVar(value="Choose a folder to begin.")
         self.public_url = ""
         self.lan_url = ""
+        self.mdns_url = ""
+        self.port80_error = ""
+        self.port80_forward_port = 0
+        self.local_url_label = None
+        self.port80_button = None
         self.setup_frame = None
         self.command_notice_shown = False
         self.command_path = str(Path(__file__).resolve())
@@ -3068,6 +3347,81 @@ class App:
         fg = style.lookup("TLabel", "foreground") or "#172033"
         bg = style.lookup("TFrame", "background") or "#ffffff"
         return style, str(fg), str(bg)
+
+    def _layout_wrap_bar(self, bar: ttk.Frame, left_widgets: list[ttk.Widget], right_widgets: list[ttk.Widget] | None = None, hgap: int = 6, vgap: int = 6, width: int | None = None) -> None:
+        try:
+            if not bar.winfo_exists():
+                return
+            w = width if width is not None else bar.winfo_width()
+        except tk.TclError:
+            return
+        if w < 80:
+            return
+        state = getattr(bar, "_wrap_state", None)
+        if state is None:
+            state = {"w": -1, "h": -1}
+            bar._wrap_state = state  # type: ignore[attr-defined]
+        if abs(w - state["w"]) < 4:
+            return
+        state["w"] = w
+        x, y, row_h = 0, 0, 0
+        for btn in left_widgets:
+            try:
+                bw = max(btn.winfo_reqwidth(), 32)
+                bh = max(btn.winfo_reqheight(), 24)
+            except tk.TclError:
+                continue
+            if x > 0 and x + bw > w:
+                x = 0
+                y += row_h + vgap
+                row_h = 0
+            btn.place(x=x, y=y, width=bw, height=bh)
+            x += bw + hgap
+            row_h = max(row_h, bh)
+        if right_widgets:
+            rw_total = 0
+            r_sizes: list[tuple[ttk.Widget, int, int]] = []
+            for btn in right_widgets:
+                try:
+                    bw = max(btn.winfo_reqwidth(), 32)
+                    bh = max(btn.winfo_reqheight(), 24)
+                    r_sizes.append((btn, bw, bh))
+                    rw_total += bw + hgap
+                except tk.TclError:
+                    pass
+            rw_total = max(0, rw_total - hgap)
+            if x > 0 and x + rw_total <= w:
+                rx = w - rw_total
+                for btn, bw, bh in r_sizes:
+                    btn.place(x=rx, y=y, width=bw, height=bh)
+                    rx += bw + hgap
+                    row_h = max(row_h, bh)
+            else:
+                if x > 0:
+                    x = 0
+                    y += row_h + vgap
+                    row_h = 0
+                for btn, bw, bh in r_sizes:
+                    if x > 0 and x + bw > w:
+                        x = 0
+                        y += row_h + vgap
+                        row_h = 0
+                    btn.place(x=x, y=y, width=bw, height=bh)
+                    x += bw + hgap
+                    row_h = max(row_h, bh)
+        total_h = max(y + row_h, 28)
+        if total_h != state["h"]:
+            state["h"] = total_h
+            bar.configure(height=total_h)
+
+    def _enable_wrap_bar(self, bar: ttk.Frame, left_widgets: list[ttk.Widget], right_widgets: list[ttk.Widget] | None = None, hgap: int = 6, vgap: int = 6) -> None:
+        bar.pack_propagate(False)
+        bar.grid_propagate(False)
+        bar.update_idletasks()
+        init_h = max([w.winfo_reqheight() for w in [*left_widgets, *(right_widgets or [])]] + [30])
+        bar.configure(height=init_h)
+        bar.bind("<Configure>", lambda e: self._layout_wrap_bar(bar, left_widgets, right_widgets, hgap, vgap, e.width))
+        self.window.after_idle(lambda: self._layout_wrap_bar(bar, left_widgets, right_widgets, hgap, vgap))
 
     def _apply_window_bounds(self, desired_w: int, desired_h: int, min_w: int, min_h: int) -> None:
         try:
@@ -3255,15 +3609,16 @@ class App:
         self._register_wrap(ttk.Label(password_box, text=f"Use at least {MIN_PASSWORD_LENGTH} characters. You can change the password even while sharing.")).pack(anchor="w")
         password_row = ttk.Frame(password_box)
         password_row.pack(fill="x", pady=(7, 0))
-        self.password_entry = ttk.Entry(password_row, textvariable=self.password_var, show="•", width=30)
-        self.password_entry.pack(side="left", fill="x", expand=True)
+        self.password_entry = ttk.Entry(password_row, textvariable=self.password_var, show="•")
+        self.password_entry.pack(fill="x", expand=True)
         self.password_entry.bind("<Return>", lambda _e: self.apply_password() if self.share_state else self.start())
-        self.show_password_button = ttk.Button(password_row, text="Show", width=6, command=self.toggle_password)
-        self.show_password_button.pack(side="left", padx=(6, 0))
-        ttk.Button(password_row, text="Generate", command=self.generate_password).pack(side="left", padx=(6, 0))
-        ttk.Button(password_row, text="Copy", width=6, command=self.copy_password).pack(side="left", padx=(6, 0))
-        self.apply_pw_button = ttk.Button(password_row, text="Apply password", command=self.apply_password, state="disabled")
-        self.apply_pw_button.pack(side="left", padx=(6, 0))
+        pw_btn_row = ttk.Frame(password_box)
+        pw_btn_row.pack(fill="x", pady=(6, 0))
+        self.show_password_button = ttk.Button(pw_btn_row, text="Show", width=6, command=self.toggle_password)
+        pw_gen_btn = ttk.Button(pw_btn_row, text="Generate", command=self.generate_password)
+        pw_copy_btn = ttk.Button(pw_btn_row, text="Copy", width=6, command=self.copy_password)
+        self.apply_pw_button = ttk.Button(pw_btn_row, text="Apply password", command=self.apply_password, state="disabled")
+        self._enable_wrap_bar(pw_btn_row, [self.show_password_button, pw_gen_btn, pw_copy_btn, self.apply_pw_button])
         self._register_wrap(ttk.Label(password_box, textvariable=self.password_hint_var, foreground="#5c6c82")).pack(anchor="w", pady=(5, 0))
         ttk.Radiobutton(password_box, text="Internet link (HTTPS via Cloudflare) — share anywhere", value="internet", variable=self.mode_var, command=self._on_mode_change).pack(anchor="w", pady=(9, 0))
         self.lan_check = ttk.Checkbutton(password_box, text="Also allow direct same-Wi-Fi access (faster on local network, unencrypted)", variable=self.lan_var)
@@ -3274,29 +3629,27 @@ class App:
         start_row = ttk.Frame(outer)
         start_row.pack(fill="x", pady=(2, 12))
         self.start_button = ttk.Button(start_row, text="Start secure sharing", style="Accent.TButton", command=self.start, state="disabled")
-        self.start_button.pack(side="left")
         self.stop_button = ttk.Button(start_row, text="Stop sharing", command=self.stop, state="disabled")
-        self.stop_button.pack(side="left", padx=(8, 0))
         self.devices_button = ttk.Button(start_row, text="Connected devices (0)", command=self.show_devices, state="disabled")
-        self.devices_button.pack(side="right")
+        self._enable_wrap_bar(start_row, [self.start_button, self.stop_button], [self.devices_button], hgap=8)
 
         box = ttk.LabelFrame(outer, text="Share details", padding=14)
         box.pack(fill="x", pady=(0, 12))
         self._register_wrap(ttk.Label(box, textvariable=self.url_var, font=("TkDefaultFont", 11, "bold")), 100).pack(anchor="w")
-        self._register_wrap(ttk.Label(box, textvariable=self.local_url_var), 100).pack(anchor="w", pady=(4, 0))
+        self.local_url_label = self._register_wrap(ttk.Label(box, textvariable=self.local_url_var), 100)
+        self.local_url_label.pack(anchor="w", pady=(4, 0))
+        self.port80_button = ttk.Button(box, text="Enable http://sharer.local (remove port number)", command=self.enable_port80)
         self.password_label = self._register_wrap(ttk.Label(box, text="Your password will not be displayed here."), 100)
         self.password_label.pack(anchor="w", pady=(6, 0))
         ttk.Checkbutton(box, text="Include the password in the QR code (anyone who scans it gets in)", variable=self.qr_password_var).pack(anchor="w", pady=(6, 0))
         copy_row = ttk.Frame(box)
         copy_row.pack(fill="x", pady=(10, 0))
         self.qr_button = ttk.Button(copy_row, text="Show QR code", command=self.show_qr, state="disabled")
-        self.qr_button.pack(side="left")
-        ttk.Button(copy_row, text="Copy link", command=self.copy_link).pack(side="left", padx=(6, 0))
-        ttk.Button(copy_row, text="Copy message", command=self.copy_message).pack(side="left", padx=(6, 0))
+        copy_link_btn = ttk.Button(copy_row, text="Copy link", command=self.copy_link)
+        copy_msg_btn = ttk.Button(copy_row, text="Copy message", command=self.copy_message)
         self.open_browser_button = ttk.Button(copy_row, text="Open in browser", command=self.open_in_browser, state="disabled")
-        self.open_browser_button.pack(side="left", padx=(6, 0))
         self.new_link_button = ttk.Button(copy_row, text="New link", command=self.rotate_tunnel, state="disabled")
-        self.new_link_button.pack(side="left", padx=(6, 0))
+        self._enable_wrap_bar(copy_row, [self.qr_button, copy_link_btn, copy_msg_btn, self.open_browser_button, self.new_link_button])
 
         self.progress = ttk.Progressbar(outer, mode="indeterminate")
         self.progress.pack(fill="x", pady=(4, 6))
@@ -3304,14 +3657,14 @@ class App:
 
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(14, 0))
-        ttk.Button(footer, text="Check for updates", command=self.check_updates_now).pack(side="left")
+        updates_btn = ttk.Button(footer, text="Check for updates", command=self.check_updates_now)
         self.launcher_btn = ttk.Button(
             footer,
             text=f"Remove '{LAUNCH_COMMAND}' command" if launcher_installed() else f"Add '{LAUNCH_COMMAND}' command",
             command=self.toggle_launcher,
         )
-        self.launcher_btn.pack(side="left", padx=(8, 0))
-        ttk.Button(footer, text="View log", command=self.show_log).pack(side="right")
+        log_btn = ttk.Button(footer, text="View log", command=self.show_log)
+        self._enable_wrap_bar(footer, [updates_btn, self.launcher_btn], [log_btn], hgap=8)
 
         if should_show_update_notice(self.previous_version):
             self.window.after(350, self._show_version_notice)
@@ -3619,8 +3972,18 @@ class App:
         if not link:
             self.status_var.set("Start sharing first; the link will appear here.")
             return
+        target = link
+        if not self.public_url:
+            can_resolve_local = False
+            try:
+                socket.getaddrinfo("sharer.local", None, socket.AF_INET)
+                can_resolve_local = True
+            except OSError:
+                can_resolve_local = False
+            if not can_resolve_local:
+                target = self.lan_url or f"http://127.0.0.1:{self.server_port}/"
         import webbrowser
-        webbrowser.open(link)
+        webbrowser.open(target)
 
     def rotate_tunnel(self):
         if not self.server or not self.public_var.get():
@@ -3708,28 +4071,80 @@ class App:
             return
         window = self.device_window = tk.Toplevel(self.window)
         window.title("Connected devices · Owner controls")
-        window.geometry("720x360")
+        try:
+            sw = max(window.winfo_screenwidth(), 640)
+            sh = max(window.winfo_screenheight(), 480)
+        except tk.TclError:
+            sw, sh = 1280, 800
+        w = min(740, sw - 48)
+        h = min(410, sh - 80)
+        window.minsize(min(400, sw - 60), min(280, sh - 90))
+        window.geometry(f"{w}x{h}")
         window.transient(self.window)
         window.protocol("WM_DELETE_WINDOW", self._close_devices)
-        ttk.Label(window, text="Connected devices", font=("TkDefaultFont", 15, "bold")).pack(anchor="w", padx=16, pady=(14, 3))
-        ttk.Label(window, text="This panel is only on the owner’s computer. Select a device, then press Disconnect to end its Folder Share session. Hold Ctrl or Shift to select several.", wraplength=680).pack(anchor="w", padx=16, pady=(0, 10))
+
+        container = ttk.Frame(window, padding=(16, 14))
+        container.pack(fill="both", expand=True)
+        container.columnconfigure(0, weight=1)
+        container.rowconfigure(2, weight=1)
+
+        ttk.Label(container, text="Connected devices", font=("TkDefaultFont", 15, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 3))
+        subtitle = ttk.Label(
+            container,
+            text="This panel is only on the owner’s computer. Select a device, then press Disconnect selected to end its Folder Share session. Hold Ctrl or Shift to select several.",
+            wraplength=max(260, w - 40),
+        )
+        subtitle.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+
+        table = ttk.Frame(container)
+        table.grid(row=2, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+
         columns = ("nickname", "status", "connected", "last_seen", "address")
-        table = ttk.Frame(window)
-        table.pack(fill="both", expand=True, padx=16)
-        self.device_tree = ttk.Treeview(table, columns=columns, show="headings", height=9, selectmode="extended")
+        self.device_tree = ttk.Treeview(table, columns=columns, show="headings", height=6, selectmode="extended")
         headings = {"nickname": "Nickname", "status": "Status", "connected": "Connected", "last_seen": "Last seen", "address": "Network address"}
-        widths = {"nickname": 170, "status": 90, "connected": 150, "last_seen": 150, "address": 120}
+        weights = {"nickname": 0.25, "status": 0.12, "connected": 0.23, "last_seen": 0.20, "address": 0.20}
+        minwidths = {"nickname": 100, "status": 65, "connected": 115, "last_seen": 85, "address": 105}
         for column in columns:
             self.device_tree.heading(column, text=headings[column])
-            self.device_tree.column(column, width=widths[column], anchor="w")
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.device_tree.yview)
-        self.device_tree.configure(yscrollcommand=scrollbar.set)
-        self.device_tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        actions = ttk.Frame(window)
-        actions.pack(fill="x", padx=16, pady=12)
-        ttk.Button(actions, text="Disconnect selected", command=self.disconnect_selected).pack(side="left")
-        ttk.Button(actions, text="Refresh", command=self.refresh_devices).pack(side="left", padx=(8, 0))
+            self.device_tree.column(column, width=int(660 * weights[column]), minwidth=minwidths[column], stretch=True, anchor="w")
+
+        vbar = ttk.Scrollbar(table, orient="vertical", command=self.device_tree.yview)
+        hbar = ttk.Scrollbar(table, orient="horizontal", command=self.device_tree.xview)
+        self.device_tree.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        self.device_tree.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+
+        last_table_w = [0]
+
+        def on_container_resize(event):
+            try:
+                if subtitle.winfo_exists():
+                    subtitle.configure(wraplength=max(240, event.width - 36))
+            except tk.TclError:
+                pass
+
+        def on_tree_resize(event):
+            tw = event.width
+            if tw < 120 or abs(tw - last_table_w[0]) < 8 or not self.device_tree:
+                return
+            last_table_w[0] = tw
+            avail = max(tw - 4, sum(minwidths.values()))
+            for column in columns:
+                col_w = max(minwidths[column], int(avail * weights[column]))
+                self.device_tree.column(column, width=col_w)
+
+        container.bind("<Configure>", on_container_resize)
+        self.device_tree.bind("<Configure>", on_tree_resize)
+
+        actions = ttk.Frame(container)
+        actions.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        disconnect_btn = ttk.Button(actions, text="Disconnect selected", command=self.disconnect_selected)
+        refresh_btn = ttk.Button(actions, text="Refresh", command=self.refresh_devices)
+        close_btn = ttk.Button(actions, text="Close", command=self._close_devices)
+        self._enable_wrap_bar(actions, [disconnect_btn, refresh_btn], [close_btn], hgap=8)
         self.refresh_devices()
 
     def _close_devices(self):
@@ -3842,6 +4257,8 @@ class App:
         self.bind_host = "0.0.0.0" if lan_enabled else "127.0.0.1"
         port_candidates = (80, 8080, 0) if lan_enabled else (0,)
         last_exc: OSError | None = None
+        self.port80_error = ""
+        self.port80_forward_port = 0
         self.server = None
         for candidate_port in port_candidates:
             try:
@@ -3849,6 +4266,11 @@ class App:
                 break
             except OSError as exc:
                 last_exc = exc
+                if candidate_port == 80:
+                    if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
+                        self.port80_error = "permission"
+                    else:
+                        self.port80_error = "in_use"
         if self.server is None:
             self.share_state = None
             self.progress.stop()
@@ -3862,27 +4284,10 @@ class App:
         self.thread.start()
 
         port = self.server.server_address[1]
-        port_suffix = "" if port == 80 else f":{port}"
-        ips = local_ips()
-        primary_ip = ips[0] if ips else "127.0.0.1"
-        lan_url = f"http://{primary_ip}{port_suffix}/"
-        extra_urls = [f"http://{ip}{port_suffix}/" for ip in ips[1:3]]
         self.server_port = port
         self.cloudflared_path = cloudflared_path
         self.tunnel_retry_count = 0
-        self.lan_url = lan_url if lan_enabled else ""
-        mdns_url = ""
-        if lan_enabled and ips:
-            self.mdns = MdnsResponder("sharer.local")
-            if self.mdns.start(primary_ip):
-                mdns_url = f"http://sharer.local{port_suffix}/"
-            else:
-                self.mdns = None
-        if lan_enabled:
-            parts = ([mdns_url] if mdns_url else []) + [lan_url] + extra_urls
-            self.local_url_var.set("Same Wi‑Fi / Hotspot: " + "  ·  ".join(parts))
-        else:
-            self.local_url_var.set("")
+        ips = self._update_local_links_ui(lan_enabled)
         self.stop_button.config(state="normal")
         self.devices_button.config(state="normal")
         self.open_browser_button.config(state="normal")
@@ -3897,13 +4302,142 @@ class App:
             self._start_tunnel(port, cloudflared_path)
         else:
             self.progress.stop()
-            self.url_var.set(mdns_url or lan_url)
             self.qr_button.config(state="normal")
             self.password_label.config(text="Password is active and hidden.")
             if ips:
-                self.status_var.set(f"Offline / Same Wi‑Fi sharing is active ({mdns_url or lan_url}). Share the link or QR code.")
+                shown = self.mdns_url or self.lan_url
+                extra = " (click 'Enable http://sharer.local' above to remove the port number)" if self.port80_error == "permission" and self.server_port != 80 and platform.system().lower() in ("linux", "darwin") else ""
+                self.status_var.set(f"Offline / Same Wi-Fi sharing is active ({shown}). Share the link or QR code{extra}.")
             else:
-                self.status_var.set("⚠ No Wi‑Fi or LAN connection detected (showing 127.0.0.1 only). Connect to Wi‑Fi or turn on a hotspot so other devices can reach this folder.")
+                self.status_var.set("⚠ No Wi-Fi or LAN connection detected (showing 127.0.0.1 only). Connect to Wi-Fi or turn on a hotspot so other devices can reach this folder.")
+
+    def _update_local_links_ui(self, lan_enabled: bool) -> list[str]:
+        if self.mdns:
+            self.mdns.stop()
+            self.mdns = None
+        ips = local_ips()
+        primary_ip = ips[0] if ips else "127.0.0.1"
+        effective_port = 80 if (self.server_port == 80 or (self.port80_forward_port and self.port80_forward_port == self.server_port)) else self.server_port
+        port_suffix = "" if effective_port == 80 else f":{effective_port}"
+        if self.server:
+            self.server.public_port = effective_port  # type: ignore[attr-defined]
+        lan_url = f"http://{primary_ip}{port_suffix}/"
+        extra_urls = [f"http://{ip}{port_suffix}/" for ip in ips[1:3]]
+        self.lan_url = lan_url if lan_enabled else ""
+        self.mdns_url = ""
+        if lan_enabled and ips:
+            mdns = MdnsResponder("sharer.local")
+            if mdns.start(ips, http_port=effective_port):
+                self.mdns = mdns
+                self.mdns_url = f"http://sharer.local{port_suffix}/"
+        if lan_enabled:
+            ip_list = "  ·  ".join([lan_url] + extra_urls)
+            if self.public_var.get() and self.cloudflared_path:
+                parts = ([self.mdns_url] if self.mdns_url else []) + [lan_url] + extra_urls
+                self.local_url_var.set("Same Wi-Fi / Hotspot: " + "  ·  ".join(parts))
+            else:
+                self.url_var.set(self.mdns_url or lan_url)
+                if self.mdns_url:
+                    self.local_url_var.set(f"Direct Wi-Fi IP (works on every phone): {ip_list}")
+                else:
+                    self.local_url_var.set(f"Direct Wi-Fi IP: {ip_list}")
+        else:
+            self.local_url_var.set("")
+        if self.port80_button is not None:
+            show_btn = (
+                lan_enabled
+                and effective_port != 80
+                and self.port80_error == "permission"
+                and platform.system().lower() in ("linux", "darwin")
+            )
+            if show_btn and self.local_url_label is not None:
+                self.port80_button.config(
+                    state="normal",
+                    text=f"Remove :{effective_port} port (enable http://sharer.local)",
+                )
+                if not self.port80_button.winfo_ismapped():
+                    self.port80_button.pack(anchor="w", pady=(6, 0), after=self.local_url_label)
+            elif self.port80_button.winfo_ismapped():
+                self.port80_button.pack_forget()
+        return ips
+
+    def enable_port80(self):
+        if not self.server:
+            return
+        plan, manual = port80_setup_plan(self.server_port or 8080, local_ip(), gui=True)
+        if not plan:
+            messagebox.showinfo("Manual step needed", manual)
+            return
+        if self.port80_button is not None:
+            self.port80_button.config(state="disabled")
+        self.progress.start(12)
+        self.status_var.set("Waiting for OS permission to enable http://sharer.local without a port number…")
+
+        def worker():
+            try:
+                proc = subprocess.run(plan, capture_output=True, text=True, timeout=120)
+                self.ui(self._on_port80_setup_done, proc.returncode, (proc.stderr or proc.stdout or "").strip(), manual)
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.ui(self._on_port80_setup_done, 1, str(exc), manual)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_port80_setup_done(self, returncode: int, err_text: str, manual: str):
+        if not self.server:
+            self.progress.stop()
+            return
+        self.progress.stop()
+        if returncode != 0:
+            if self.port80_button is not None:
+                self.port80_button.config(state="normal")
+            lowered = err_text.lower()
+            cancelled = returncode in (126, 127) or "dismissed" in lowered or "canceled" in lowered or "cancelled" in lowered or "user canceled" in lowered
+            self.status_var.set(f"Port-free setup cancelled; sharing continues at http://sharer.local:{self.server_port}/")
+            if not cancelled:
+                messagebox.showerror("Could not enable port 80", f"{err_text or 'The system command did not finish.'}\n\n{manual}")
+            return
+        if platform.system().lower() == "darwin":
+            self.port80_forward_port = self.server_port
+            self.port80_error = ""
+            self._update_local_links_ui(True)
+            self.status_var.set("Port-free sharing enabled! Phones on the same Wi-Fi can open http://sharer.local")
+            return
+        if self._rebind_local_port(80):
+            self.port80_error = ""
+            self._update_local_links_ui(True)
+            self.status_var.set("Port-free sharing enabled! Phones on the same Wi-Fi can open http://sharer.local")
+        else:
+            if self.port80_button is not None:
+                self.port80_button.config(state="normal")
+            messagebox.showerror(
+                "Port 80 is busy",
+                f"Permission was updated, but port 80 is currently held by another program.\n\nKeep sharing at http://sharer.local:{self.server_port}/ or stop the other web server and restart sharing.",
+            )
+
+    def _rebind_local_port(self, new_port: int) -> bool:
+        if not self.server or not self.share_state:
+            return False
+        if self.server_port == new_port:
+            return True
+        old_server = self.server
+        try:
+            new_server = ReusableServer((self.bind_host, new_port), FolderHandler)
+        except OSError:
+            return False
+        new_server.share_state = self.share_state  # type: ignore[attr-defined]
+        new_server.public_port = new_port  # type: ignore[attr-defined]
+        self.server = new_server
+        self.server_port = new_port
+        self.thread = threading.Thread(target=new_server.serve_forever, daemon=True)
+        self.thread.start()
+        try:
+            old_server.shutdown()
+            old_server.server_close()
+        except OSError:
+            pass
+        if self.public_var.get() and self.cloudflared_path:
+            self._start_tunnel(new_port, self.cloudflared_path)
+        return True
 
     def stop(self):
         self.tunnel_generation += 1  # cancels pending reconnects and timeouts
@@ -3933,6 +4467,11 @@ class App:
         self.local_url_var.set("")
         self.public_url = ""
         self.lan_url = ""
+        self.mdns_url = ""
+        self.port80_error = ""
+        self.port80_forward_port = 0
+        if self.port80_button is not None and self.port80_button.winfo_ismapped():
+            self.port80_button.pack_forget()
         self.password_label.config(text="Password is hidden")
         self.qr_button.config(state="disabled")
         self.open_browser_button.config(state="disabled")
@@ -3962,14 +4501,15 @@ class App:
         if not link:
             messagebox.showinfo("QR code not ready", "Start sharing and wait until a sharing link appears.")
             return
+        qr_target = self.public_url or self.lan_url or link
         include = bool(self.qr_password_var.get())
         if include and not messagebox.askyesno("Include the password?", "Anyone who scans this QR code gets the link AND the password.\n\nOnly continue if you are showing it in person to someone you trust.", default="no"):
             return
         self._qr_has_password = include
-        self._qr_link_shown = link
+        self._qr_link_shown = qr_target
         self.qr_button.config(state="disabled")
         self.status_var.set("Preparing the QR code…")
-        threading.Thread(target=self._qr_worker, args=(include, link, self.password), daemon=True).start()
+        threading.Thread(target=self._qr_worker, args=(include, qr_target, self.password), daemon=True).start()
 
     def _qr_worker(self, include_password: bool, url: str, password: str):
         try:
@@ -4007,7 +4547,10 @@ class App:
         label.image = image
         label.pack(padx=18, pady=8)
         link_shown = getattr(self, "_qr_link_shown", self._share_link())
-        ttk.Label(qr_window, text=link_shown, wraplength=420, justify="center").pack(padx=18, pady=(0, 8))
+        caption = link_shown
+        if not self.public_url and self.mdns_url and link_shown != self.mdns_url:
+            caption = f"QR uses direct Wi-Fi IP (works on every phone): {link_shown}\nEasy link to type on same Wi-Fi: {self.mdns_url}"
+        ttk.Label(qr_window, text=caption, wraplength=440, justify="center").pack(padx=18, pady=(0, 8))
         btn_row = ttk.Frame(qr_window)
         btn_row.pack(pady=(0, 16))
         ttk.Button(btn_row, text="Copy link", command=lambda: self._copy(link_shown, "Link copied.")).pack(side="left", padx=(0, 8))
@@ -4164,6 +4707,7 @@ def _handle_cli_flags() -> bool:
             "  --foreground, --no-detach  Keep running attached to this terminal\n"
             "  --install                  Install the 'sharer' terminal command\n"
             "  --uninstall                Remove the 'sharer' command and any old desktop entry\n"
+            "  --enable-port80            Allow port 80 so sharer.local works without :8080\n"
             "  -v, --version              Show version and exit\n"
             "  -h, --help                 Show this help message and exit"
         )
@@ -4178,6 +4722,17 @@ def _handle_cli_flags() -> bool:
     if "--uninstall" in args:
         uninstall_sharer_command()
         _safe_print(f"Removed '{LAUNCH_COMMAND}' launcher and desktop shortcut.")
+        return True
+    if "--enable-port80" in args:
+        plan, manual = port80_setup_plan(8080, local_ip(), gui=False)
+        if not plan:
+            _safe_print(manual)
+            return True
+        res = subprocess.run(plan)
+        if res.returncode == 0:
+            _safe_print("Port 80 enabled. You can now use http://sharer.local without a port number.")
+        else:
+            _safe_print(manual)
         return True
     return False
 

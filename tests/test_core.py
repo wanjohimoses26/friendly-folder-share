@@ -482,6 +482,69 @@ class CrossPlatformAndNewFeatureTests(unittest.TestCase):
                 sharer._safe_copy_file(src, dst)
             self.assertEqual(dst.read_text(encoding="utf-8"), "hello")
 
+    def test_mdns_legacy_unicast_and_service_responses(self):
+        mdns = sharer.MdnsResponder("sharer.local")
+        mdns.ips = ["192.168.43.1", "192.168.100.5"]
+        mdns.ip = "192.168.43.1"
+        mdns.http_port = 8080
+        qname = sharer.MdnsResponder._encode_name("sharer.local")
+        legacy_q = b"\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x01\x00\x01"
+        txid, queries = mdns._parse_query_details(legacy_q)
+        self.assertEqual(txid, b"\x12\x34")
+        self.assertEqual(queries, [("sharer.local", 1, 1)])
+        reply = mdns.build_response("192.168.100.5", ttl=10, txid=txid, question=qname + b"\x00\x01\x00\x01", cache_flush=False)
+        self.assertTrue(reply.startswith(b"\x12\x34\x84\x00\x00\x01\x00\x01"))
+        self.assertTrue(reply.endswith(b"\xc0\xa8\x64\x05"))
+        svc = mdns.build_service_response("192.168.100.5", ttl=120)
+        self.assertIn(sharer.MdnsResponder._encode_name("_http._tcp.local"), svc)
+        self.assertIn(sharer.MdnsResponder._encode_name("sharer.local"), svc)
+
+    def test_port80_setup_plan_linux_and_macos(self):
+        with mock.patch.object(sharer.platform, "system", return_value="Linux"), \
+             mock.patch.object(sharer.os, "geteuid", return_value=1000, create=True), \
+             mock.patch.object(sharer.shutil, "which", side_effect=lambda name: "/usr/bin/pkexec" if name == "pkexec" else None):
+            cmd, manual = sharer.port80_setup_plan(8080, "192.168.100.5", gui=True)
+            self.assertEqual(cmd[:2], ["pkexec", "sh"])
+            self.assertIn("ip_unprivileged_port_start=80", cmd[3])
+            self.assertIn("ufw allow 80/tcp", cmd[3])
+            self.assertIn("sysctl -w net.ipv4.ip_unprivileged_port_start=80", manual)
+
+        with mock.patch.object(sharer.platform, "system", return_value="Darwin"), \
+             mock.patch.object(sharer.shutil, "which", side_effect=lambda name: "/usr/bin/osascript" if name == "osascript" else None):
+            cmd, manual = sharer.port80_setup_plan(8080, "192.168.100.5", gui=True)
+            self.assertEqual(cmd[:2], ["osascript", "-e"])
+            self.assertIn("com.apple/friendlyfoldershare", cmd[2])
+            self.assertIn("port 80 -> 192.168.100.5 port 8080", cmd[2])
+            self.assertIn("pfctl", manual)
+
+    def test_server_public_port_80_omits_port_in_local_url_and_origin_ok(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = sharer.ShareState(Path(directory), "strong-password-123")
+            server = sharer.ReusableServer(("0.0.0.0", 0), sharer.FolderHandler)
+            server.share_state = state
+            server.public_port = 80
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/login",
+                    "password=strong-password-123",
+                    {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Host": "sharer.local",
+                        "Origin": "http://sharer.local",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertIn(resp.status, (302, 303))
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,7 @@ Pick your operating system and paste one command into your terminal:
 - **Is it safe?** Only the chosen folder is reachable, behind a PBKDF2-protected password. Internet links are encrypted with HTTPS. Share only folders you are happy to expose.
 - **Does it cost anything or send data to the author?** No. There is no telemetry.
 - **Does `sharer.local` slow down transfers?** No. `.local` (mDNS) only resolves the IP address once; file transfers go directly over your Wi-Fi or LAN at full speed.
+- **Why does `sharer.local` sometimes show `:8080` on Linux/macOS?** Browsers default to port `80`, which Linux and macOS block non-admin apps from using directly (Windows allows it out of the box). Click **Remove :8080 port (enable http://sharer.local)** inside the app once (or run `python3 sharer.py --enable-port80`) to enable `http://sharer.local` with no port number and open your Wi-Fi firewall automatically.
 - **Can it handle huge files (2 GB+) or slow connections?** Yes. Transfers use persistent HTTP/1.1 connections, automatically adapt chunk sizes (256 KB on slow connections up to 16 MB on fast Wi-Fi), and resume automatically from saved bytes if a connection drops.
 - **Why does the internet link change?** It uses a free Cloudflare Quick Tunnel: fine for casual sharing, no uptime guarantee. If a tunnel drops, Folder Share notifies you and spins up a fresh one automatically.
 
@@ -68,7 +69,7 @@ Updates come from GitHub Releases only. The app checks at start and every 6 hour
 ## Troubleshooting
 
 - **`sharer` command not found:** open a new terminal, or run `python3 ~/sharer.py` directly.
-- **`sharer.local` doesn't open on an older Android phone:** use the displayed IP address (`http://192.168.x.x:...`) or scan the QR code.
+- **`sharer.local` says "site can't be reached" on a phone:** click **Remove :8080 port (enable http://sharer.local)** if shown (so typing `sharer.local` without `:8080` connects), ensure both devices are on the same Wi-Fi/hotspot without client isolation, or scan the QR code / type the direct Wi-Fi IP (`http://192.168.x.x`).
 - **Internet link will not start:** antivirus or a firewall may block `cloudflared` in `~/.friendly_folder_share`; allow it, or switch to **Offline / Same Wi-Fi** mode.
 - **Log file:** `~/.friendly_folder_share/folder_share.log` (or click **View log** in the app).
 

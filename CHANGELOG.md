@@ -7,6 +7,16 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+### Fixed
+- Phone & cross-network `sharer.local` discovery: `MdnsResponder` now handles RFC 6762 Legacy Unicast queries (`txid` + Question section + direct unicast reply when queried from ephemeral ports), joins multicast across all active LAN/hotspot interfaces, sets `IP_MULTICAST_IF` per interface, responds cleanly to IPv6/HTTPS queries with NODATA and `_http._tcp.local` DNS-SD service discovery, and cooperates with Avahi (`avahi-publish`) on Linux and Bonjour (`dns-sd`) on macOS.
+- Offline QR reliability: offline QR codes now encode the direct Wi-Fi IP (`http://192.168.x.x/...`) while displaying `http://sharer.local` beside it so phones with Private DNS or AP isolation still connect when scanning.
+- Connected devices window & action bars: fixed buttons getting clipped or hidden when resizing shorter/narrower by pinning the action bar in a responsive grid, adding horizontal scrolling and dynamic column widths/text wrapping, and auto-wrapping action button bars cleanly across narrow windows.
+
+### Added
+- One-click port-free `http://sharer.local` (no `:8080` port): added **Remove :8080 port (enable http://sharer.local)** button in Share details (and `--enable-port80` CLI flag) using safe OS-level permission (`sysctl net.ipv4.ip_unprivileged_port_start=80` + active `ufw`/`firewalld` rules on Linux; `pfctl` port-80 redirect on macOS) and live port-80 server rebinding without disconnecting active users.
+
+min_version: 2.7.3
+
 ## [2.7.2] - 2026-12-07
 
 ### Fixed
