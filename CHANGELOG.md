@@ -7,6 +7,8 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-07
+
 ### Fixed
 - File transfers for huge files (2 GB+): selecting or dropping files now starts uploading immediately instead of sitting idle as `queued`, uses persistent HTTP/1.1 keep-alive connections, adapts chunk size dynamically (256 KB on slow/mobile links up to 16 MB on fast Wi-Fi/LAN), uses a rolling speed/ETA window, resyncs mid-chunk progress on transient drops without restarting from zero, and supports files up to 16 GB.
 - Cloudflare tunnel link & QR reliability: waits for Cloudflare edge registration (`Registered tunnel connection`) and non-caching `1.1.1.1` DNS propagation before marking the tunnel/QR ready, avoiding initial `NXDOMAIN` errors when scanned immediately.
