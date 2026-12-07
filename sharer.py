@@ -183,7 +183,7 @@ APP_VERSION = "2.7.0"
 GITHUB_OWNER = "wanjohimoses26"
 GITHUB_REPO = "friendly-folder-share"
 LAUNCH_COMMAND = "sharer"
-MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB per upload; limited by available disk space
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GB per upload; limited by available disk space
 SESSION_SECONDS = 8 * 60 * 60
 MIN_PASSWORD_LENGTH = 12
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -321,6 +321,84 @@ def verify_update_payload(source: bytes, checksum_text: str, expected_version: s
         raise ValueError("The downloaded file version does not match the release version.")
 
 
+def _safe_chmod(path: Path, mode: int) -> None:
+    try:
+        path.chmod(mode)
+    except OSError:
+        pass
+
+
+def _safe_copy_file(src: Path, dst: Path) -> None:
+    shutil.copyfile(src, dst)
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+
+
+def _safe_replace(src: Path, dst: Path) -> None:
+    for delay in (0.05, 0.15, 0.3):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                shutil.move(str(src), str(dst))
+                return
+            raise
+    src.replace(dst)
+
+
+def _safe_rmtree(target: Path) -> None:
+    def _on_error(func, path, _exc_info):
+        try:
+            os.chmod(path, 0o700)
+            func(path)
+        except OSError:
+            raise
+
+    try:
+        shutil.rmtree(target, onexc=_on_error)
+    except TypeError:
+        shutil.rmtree(target, onerror=_on_error)
+
+
+def _redirect_data_dir(new_dir: Path) -> None:
+    global CLOUDFLARED_DIR, SETUP_MARKER, LOG_PATH, VERSION_PATH, NOTICE_DISMISSED_PATH
+    global COMMAND_NOTICE_DISMISSED_PATH, UPDATE_CACHE_PATH, UPDATE_SKIPPED_PATH
+    global PENDING_UPDATE_PATH, ROLLBACK_NOTICE_PATH, BACKUP_DIR
+    CLOUDFLARED_DIR = new_dir
+    SETUP_MARKER = CLOUDFLARED_DIR / ".setup_complete"
+    LOG_PATH = CLOUDFLARED_DIR / "folder_share.log"
+    VERSION_PATH = CLOUDFLARED_DIR / "app-version.txt"
+    NOTICE_DISMISSED_PATH = CLOUDFLARED_DIR / "update-notice-dismissed.txt"
+    COMMAND_NOTICE_DISMISSED_PATH = CLOUDFLARED_DIR / "command-notice-dismissed.txt"
+    UPDATE_CACHE_PATH = CLOUDFLARED_DIR / "github-release-cache.json"
+    UPDATE_SKIPPED_PATH = CLOUDFLARED_DIR / "update-skipped.txt"
+    PENDING_UPDATE_PATH = CLOUDFLARED_DIR / "pending-update.json"
+    ROLLBACK_NOTICE_PATH = CLOUDFLARED_DIR / "rollback-notice.txt"
+    BACKUP_DIR = CLOUDFLARED_DIR / "backups"
+
+
+def _ensure_data_dir() -> Path:
+    try:
+        CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+        probe = CLOUDFLARED_DIR / ".write_probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return CLOUDFLARED_DIR
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / "friendly_folder_share"
+        try:
+            fallback.mkdir(parents=True, exist_ok=True)
+            _redirect_data_dir(fallback)
+        except OSError:
+            pass
+        return CLOUDFLARED_DIR
+
+
 def install_verified_update(release: dict, target: Path | None = None, progress=None) -> Path:
     def step(text: str) -> None:
         if progress:
@@ -332,16 +410,22 @@ def install_verified_update(release: dict, target: Path | None = None, progress=
     verify_update_payload(source, checksum_text, release["version"])
     step("Step 3 of 4: Installing…")
     target = (target or Path(__file__)).resolve()
+    _ensure_data_dir()
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if target.exists():
-        shutil.copy2(target, BACKUP_DIR / f"sharer-{APP_VERSION}.py")
-    with tempfile.NamedTemporaryFile("wb", dir=target.parent, prefix=".sharer-update-", delete=False) as output:
-        output.write(source)
-        temporary = Path(output.name)
+        _safe_copy_file(target, BACKUP_DIR / f"sharer-{APP_VERSION}.py")
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=target.parent, prefix=".sharer-update-", delete=False) as output:
+            output.write(source)
+            temporary = Path(output.name)
+    except PermissionError as exc:
+        raise PermissionError(f"Cannot write the update to {target.parent}. Move sharer.py to a folder you own (such as your home folder) and try again.") from exc
     try:
         if target.exists():
-            temporary.chmod(target.stat().st_mode)
-        os.replace(temporary, target)
+            _safe_chmod(temporary, target.stat().st_mode)
+        _safe_replace(temporary, target)
+    except PermissionError as exc:
+        raise PermissionError(f"Permission denied updating {target}. Move sharer.py to a writable folder and try again.") from exc
     finally:
         temporary.unlink(missing_ok=True)
     backups = sorted(BACKUP_DIR.glob("sharer-*.py"), key=lambda item: item.stat().st_mtime, reverse=True)
@@ -360,8 +444,8 @@ def _rollback_update(old_version: str, target: Path | None = None) -> str | None
             output.write(data)
             temporary = Path(output.name)
         try:
-            temporary.chmod(target.stat().st_mode)
-            os.replace(temporary, target)
+            _safe_chmod(temporary, target.stat().st_mode)
+            _safe_replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
         VERSION_PATH.write_text(old_version + "\n", encoding="utf-8")
@@ -462,7 +546,7 @@ def install_sharer_command() -> str:
         if not destination.exists() or destination.read_text(encoding="utf-8", errors="ignore") != content:
             destination.write_text(content, encoding="utf-8")
             if os.name != "nt":
-                destination.chmod(0o700)
+                _safe_chmod(destination, 0o700)
     launcher_dirs = sorted({str(destination.parent) for destination in destinations})
     if os.name == "nt":
         try:
@@ -522,10 +606,14 @@ def install_sharer_command() -> str:
 
 
 def record_and_get_previous_version() -> str | None:
-    previous = VERSION_PATH.read_text(encoding="utf-8").strip() if VERSION_PATH.exists() else None
-    VERSION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    VERSION_PATH.write_text(APP_VERSION + "\n", encoding="utf-8")
-    return previous
+    try:
+        _ensure_data_dir()
+        previous = VERSION_PATH.read_text(encoding="utf-8").strip() if VERSION_PATH.exists() else None
+        VERSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+        VERSION_PATH.write_text(APP_VERSION + "\n", encoding="utf-8")
+        return previous
+    except OSError:
+        return None
 
 
 def should_show_update_notice(previous_version: str | None) -> bool:
@@ -561,10 +649,13 @@ def _ensure_gui_session() -> None:
 
 def detach_from_terminal() -> None:
     """Relaunch a terminal-launched GUI in the background with file logging."""
-    CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_data_dir()
     _trim_log_file()
     if os.environ.get("FFS_DETACHED") == "1" or sys.stdout is None or sys.stderr is None:
-        log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
+        try:
+            log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
+        except OSError:
+            log = open(os.devnull, "w", encoding="utf-8")
         if sys.stdin is None or os.environ.get("FFS_DETACHED") == "1":
             sys.stdin = open(os.devnull, "r")
         sys.stdout = log
@@ -584,10 +675,17 @@ def detach_from_terminal() -> None:
         pythonw = Path(exe).with_name("pythonw.exe")
         if pythonw.exists():
             exe = str(pythonw)
-    command = [exe, str(Path(__file__).resolve()), *sys.argv[1:]]
+    try:
+        script_path = str(Path(__file__).resolve())
+    except OSError:
+        script_path = os.path.abspath(__file__)
+    command = [exe, script_path, *sys.argv[1:]]
     environment = os.environ.copy()
     environment["FFS_DETACHED"] = "1"
-    log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
+    try:
+        log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        return
     kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT, "close_fds": True, "env": environment}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -706,7 +804,7 @@ def ensure_cloudflared(status_callback=None) -> str:
         else:
             temporary.replace(destination)
         if os.name != "nt":
-            destination.chmod(0o700)
+            _safe_chmod(destination, 0o700)
         return str(destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -1147,6 +1245,8 @@ def friendly_error(exc: BaseException) -> str:
             return str(exc)
         if exc.errno == errno.ENOSPC:
             return "The owner's disk is full."
+        if exc.errno == errno.EROFS:
+            return "The owner's folder is on a read-only disk."
         if exc.errno in (errno.EACCES, errno.EPERM):
             return "The owner's computer does not allow that change."
         if exc.errno == errno.ENOENT:
@@ -1268,12 +1368,15 @@ class ShareState:
         if not upload_dir.is_dir():
             return
         cutoff = time.time() - UPLOAD_PART_MAX_AGE
-        for part in upload_dir.iterdir():
-            try:
-                if part.suffix in {".part", ".json"} and part.stat().st_mtime < cutoff:
-                    part.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            for part in upload_dir.iterdir():
+                try:
+                    if part.suffix in {".part", ".json"} and part.stat().st_mtime < cutoff:
+                        part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def new_session(self, address: str, user_agent: str) -> str:
         token = secrets.token_urlsafe(32)
@@ -1357,9 +1460,189 @@ class ShareState:
                 self.sessions.pop(token, None)
 
 
+class MdnsResponder:
+    """Zero-dependency mDNS responder so same-Wi-Fi devices can visit sharer.local."""
+
+    MULTICAST_IP = "224.0.0.251"
+    PORT = 5353
+
+    def __init__(self, hostname: str = "sharer.local"):
+        self.hostname = hostname.rstrip(".").lower()
+        self.ip = ""
+        self.sock: socket.socket | None = None
+        self.running = False
+        self.thread: threading.Thread | None = None
+
+    @staticmethod
+    def _encode_name(name: str) -> bytes:
+        out = bytearray()
+        for label in name.rstrip(".").split("."):
+            encoded = label.encode("ascii")
+            out.append(len(encoded))
+            out.extend(encoded)
+        out.append(0)
+        return bytes(out)
+
+    @staticmethod
+    def _decode_name(packet: bytes, offset: int) -> tuple[str, int] | None:
+        labels: list[str] = []
+        jumped = False
+        end_offset = offset
+        seen: set[int] = set()
+        while offset < len(packet):
+            if offset in seen:
+                return None
+            seen.add(offset)
+            length = packet[offset]
+            if length == 0:
+                if not jumped:
+                    end_offset = offset + 1
+                return ".".join(labels).lower(), end_offset
+            if (length & 0xC0) == 0xC0:
+                if offset + 1 >= len(packet):
+                    return None
+                if not jumped:
+                    end_offset = offset + 2
+                offset = ((length & 0x3F) << 8) | packet[offset + 1]
+                jumped = True
+                continue
+            offset += 1
+            if offset + length > len(packet):
+                return None
+            labels.append(packet[offset:offset + length].decode("utf-8", "ignore"))
+            offset += length
+        return None
+
+    def parse_queries(self, packet: bytes) -> list[tuple[str, int, int]]:
+        if len(packet) < 12:
+            return []
+        flags, qdcount = struct.unpack(">HH", packet[2:6])
+        if flags & 0x8000:
+            return []  # ignore responses
+        offset = 12
+        queries: list[tuple[str, int, int]] = []
+        for _ in range(qdcount):
+            decoded = self._decode_name(packet, offset)
+            if not decoded or decoded[1] + 4 > len(packet):
+                break
+            name, offset = decoded
+            qtype, qclass = struct.unpack(">HH", packet[offset:offset + 4])
+            offset += 4
+            queries.append((name, qtype, qclass))
+        return queries
+
+    def build_response(self, ip: str, ttl: int = 120) -> bytes:
+        qname = self._encode_name(self.hostname)
+        header = struct.pack(">HHHHHH", 0, 0x8400, 0, 1, 0, 0)
+        answer = qname + struct.pack(">HHIH", 1, 0x8001, ttl, 4) + socket.inet_aton(ip)
+        return header + answer
+
+    def start(self, ip: str) -> bool:
+        if not ip or ip.startswith("127."):
+            return False
+        self.ip = ip
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind(("", self.PORT))
+            mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_IP), socket.inet_aton("0.0.0.0"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            sock.settimeout(0.5)
+        except OSError:
+            return False
+        self.sock = sock
+        self.running = True
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        self._announce(ttl=120)
+        return True
+
+    def _announce(self, ttl: int = 120) -> None:
+        if self.sock and self.ip:
+            try:
+                self.sock.sendto(self.build_response(self.ip, ttl=ttl), (self.MULTICAST_IP, self.PORT))
+            except OSError:
+                pass
+
+    def _serve(self) -> None:
+        while self.running and self.sock:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            for name, qtype, qclass in self.parse_queries(data):
+                if name == self.hostname and qtype in (1, 255) and (qclass & 0x7FFF) in (1, 255):
+                    packet = self.build_response(self.ip, ttl=120)
+                    try:
+                        self.sock.sendto(packet, (self.MULTICAST_IP, self.PORT))
+                        if qclass & 0x8000:
+                            self.sock.sendto(packet, addr)
+                    except OSError:
+                        pass
+                    break
+
+    def stop(self) -> None:
+        self.running = False
+        if self.sock:
+            self._announce(ttl=0)
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+def _tunnel_dns_ready(host: str) -> bool:
+    """Query public DoH resolvers directly (never the local router) so we don't poison
+    the local DNS cache with an early NXDOMAIN while trycloudflare.com propagates.
+    Requires both Google and Cloudflare DoH to resolve when reachable."""
+    results: list[bool] = []
+    for url in (
+        f"https://dns.google/resolve?name={quote(host)}&type=A",
+        f"https://1.1.1.1/dns-query?name={quote(host)}&type=A",
+    ):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"Accept": "application/dns-json", "User-Agent": "FriendlyFolderShare"},
+            )
+            with urllib.request.urlopen(req, timeout=4, context=_ssl_context()) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+                results.append(bool(payload.get("Status") == 0 and payload.get("Answer")))
+        except Exception:
+            pass
+    if results:
+        return all(results)
+    try:
+        # Lightweight raw UDP DNS A-query to 8.8.8.8:53 fallback
+        txid = secrets.randbits(16)
+        qname = MdnsResponder._encode_name(host)
+        pkt = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(2.5)
+            s.sendto(pkt, ("8.8.8.8", 53))
+            ans, _ = s.recvfrom(512)
+            if len(ans) >= 12:
+                _, flags, _, ancount = struct.unpack(">HHHH", ans[:8])
+                if (flags & 0x000F) == 0 and ancount > 0:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+    request_queue_size = 64
 
 
 _PREVIEW_IMAGE_TYPES = {
@@ -1384,6 +1667,7 @@ _PREVIEW_TEXT_MAX = 256 * 1024
 
 class FolderHandler(http.server.BaseHTTPRequestHandler):
     server_version = "FriendlyFolderShare/1.0"
+    protocol_version = "HTTP/1.1"
 
     @property
     def state(self) -> ShareState:
@@ -1445,6 +1729,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         try:
             self.send_response(303)
             self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
             if extra_headers:
                 for key, value in extra_headers.items():
                     self.send_header(key, value)
@@ -1636,9 +1921,13 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
                 if target == self.state.folder:
                     raise ValueError("The shared folder itself cannot be deleted")
                 if target.is_dir():
-                    shutil.rmtree(target)
+                    _safe_rmtree(target)
                 else:
-                    target.unlink()
+                    try:
+                        target.unlink()
+                    except PermissionError:
+                        _safe_chmod(target, 0o600)
+                        target.unlink()
                 back = str(Path(rel).parent).replace(os.sep, "/")
             elif parsed.path == "/rename":
                 target = safe_child(self.state.folder, rel)
@@ -1663,7 +1952,9 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         host = self.server.server_address[0]  # type: ignore[attr-defined]
         if host in ("127.0.0.1", "::1"):
             return ""  # same-Wi-Fi access is switched off
-        return f"http://{local_ip()}:{self.server.server_address[1]}/"  # type: ignore[attr-defined]
+        port = self.server.server_address[1]  # type: ignore[attr-defined]
+        suffix = "" if port == 80 else f":{port}"
+        return f"http://{local_ip()}{suffix}/"
 
     def do_PUT(self):
         if not self._origin_ok():
@@ -1808,7 +2099,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         new_offset = offset + length
         if new_offset == total:
             destination = unique_path(target_dir, final_name)
-            temp.replace(destination)
+            _safe_replace(temp, destination)
             meta.unlink(missing_ok=True)
             with self.state.lock:
                 self.state.upload_names.pop(upload_id, None)
@@ -2142,8 +2433,8 @@ def file_page(root: Path, relative: str, message="", nickname="", search_query="
 <div class=folder-bar><h2>📂 {html.escape(Path(relative).name or 'Shared folder')}</h2><span class=muted>{stats}</span></div>
 <section class=toolbar>{search_box}{sort_form}<form class=mkdir-form method=post action=/mkdir><input type=hidden name=path value='{safe_rel_curr}'><input name=name placeholder='New folder name' required><button type=submit class=btn-primary>+ New folder</button></form></section>
 <section id=upload-zone class=upload-zone>
-<div class=upload-head><div><strong>Upload files</strong><div class=muted>Drag &amp; drop files here or browse. Uploads resume automatically if the connection drops.</div></div><div class=upload-pick><label class=btn-soft for=upload-file>Choose files</label><input id=upload-file type=file multiple data-path='{safe_rel_curr}' hidden><button id=start-upload type=button class=btn-primary>Upload</button></div></div>
-<div id=upload-status class=muted>No files selected yet.</div>
+<div class=upload-head><div><strong>Upload files</strong><div class=muted>Drag &amp; drop or choose files — uploads start right away, adapt to your speed, and auto-resume if the connection drops.</div></div><div class=upload-pick><label class=btn-primary for=upload-file>+ Choose files</label><input id=upload-file type=file multiple data-path='{safe_rel_curr}' hidden><button id=start-upload type=button class=btn-soft hidden>Start queued</button></div></div>
+<div id=upload-status class=muted>Drop files here or click Choose files (supports huge files up to 16 GB).</div>
 <progress id=upload-progress max=100 value=0 hidden></progress>
 <div id=upload-buttons class=upload-buttons hidden><button id=pause-upload type=button class=btn-soft>Pause</button><button id=resume-upload type=button class=btn-soft disabled>Resume</button><button id=cancel-upload type=button class=danger>Cancel</button></div>
 </section>
@@ -2159,11 +2450,14 @@ UPLOAD_JS = """<script>
 let upload = null;
 let uploadQueue = [];
 let transferJobs = [];
-const CHUNK = 2 * 1024 * 1024;
+const MIN_CHUNK = 256 * 1024;
+const INIT_CHUNK = 512 * 1024;
+const MAX_CHUNK = 16 * 1024 * 1024;
 const LOCAL_BASE = __LOCAL_BASE__;
 const CURRENT_PATH = __CURRENT_PATH__;
 const transferBase = '';
 let offlinePaused = false;
+let queueStarting = false;
 
 function updateConnectionNotice() {
   const note = document.getElementById('connection-note'); if (!note || !LOCAL_BASE) return;
@@ -2173,12 +2467,12 @@ function updateConnectionNotice() {
     if (onLocal) {
       note.className = 'connection-note local';
       note.querySelector('strong').textContent = '✓ Connected directly over local Wi‑Fi';
-      detail.textContent = 'Transfers stay on this network for maximum speed.';
+      detail.textContent = 'Transfers run directly on this network at maximum speed.';
       link.hidden = true;
     } else {
       note.className = 'connection-note internet';
       note.querySelector('strong').textContent = '✓ Connected through the secure internet link';
-      detail.textContent = 'On the same Wi‑Fi? Switch to the direct link for faster transfers.';
+      detail.textContent = 'On the same Wi‑Fi? Switch to the direct link for much faster large-file transfers.';
       link.hidden = false;
     }
   } catch (_) { note.querySelector('strong').textContent = 'Connection ready'; }
@@ -2200,20 +2494,26 @@ function queueFiles(files, path) {
   if (!files || !files.length) return;
   const newJobs = Array.from(files).map(file => ({
     file, name: file.name, size: file.size, path,
-    id: fileFingerprint(path, file), offset: 0, startOffset: 0,
-    paused: false, cancelled: false, xhr: null, started: 0, lastUiUpdate: 0,
+    id: fileFingerprint(path, file), offset: 0, chunkSize: INIT_CHUNK,
+    paused: false, cancelled: false, xhr: null, samples: [], lastUiUpdate: 0,
     progress: 0, speed: 0, remaining: 0, state: 'queued', error: ''
   }));
-  if (upload && upload.state === 'uploading') {
+  const activeRunning = Boolean(queueStarting || (upload && (upload.state === 'uploading' || upload.state === 'paused')));
+  if (activeRunning) {
     uploadQueue.push(...newJobs);
   } else {
     uploadQueue = newJobs;
     upload = null;
   }
   transferJobs = uploadQueue;
-  document.getElementById('start-upload').disabled = false;
-  document.getElementById('upload-status').textContent = `${uploadQueue.filter(j => j.state === 'queued').length} file(s) ready — press Upload to start.`;
+  if (fileInput) fileInput.value = '';
+  document.getElementById('transfer-manager').open = true;
   renderTransfers();
+  if (!queueStarting && (!upload || upload.state !== 'uploading')) {
+    beginNextUpload();
+  } else {
+    document.getElementById('upload-status').textContent = `Added ${newJobs.length} file(s) to the active upload queue.`;
+  }
 }
 
 const fileInput = document.getElementById('upload-file');
@@ -2237,65 +2537,77 @@ document.getElementById('resume-upload')?.addEventListener('click', resumeUpload
 document.getElementById('cancel-upload')?.addEventListener('click', cancelUpload);
 
 function startUpload() {
-  if (!uploadQueue.length) {
-    document.getElementById('upload-status').textContent = 'Choose or drop files first, then press Upload.';
+  if (!uploadQueue.some(item => item.state === 'queued' || item.state === 'paused')) {
     fileInput?.click();
     return;
   }
-  beginNextUpload();
+  if (!queueStarting && (!upload || upload.state !== 'uploading')) beginNextUpload();
+}
+
+async function syncUploadOffset(u) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+  try {
+    const stQs = new URLSearchParams({upload_id: u.id, path: u.path, name: u.file.name, total: String(u.file.size)});
+    const opts = {credentials: 'same-origin', cache: 'no-store'};
+    if (ctrl) opts.signal = ctrl.signal;
+    const resp = await fetch(transferBase + '/upload_status?' + stQs.toString(), opts);
+    if (resp.ok) {
+      const st = await resp.json();
+      if (typeof st.offset === 'number' && st.offset >= 0 && st.offset <= u.file.size) {
+        u.offset = st.offset;
+        if (st.name) u.savedAs = st.name;
+        return true;
+      }
+    }
+  } catch (_) {}
+  finally { if (timer) clearTimeout(timer); }
+  return false;
 }
 
 async function beginNextUpload() {
+  if (queueStarting) return;
   upload = uploadQueue.find(item => item.state === 'queued' || item.state === 'paused');
   if (!upload) {
     const completed = uploadQueue.filter(j => j.state === 'completed').length;
     const failed = uploadQueue.filter(j => j.state === 'error').length;
     document.getElementById('upload-status').textContent = failed
       ? `Finished: ${completed} uploaded, ${failed} failed (see Transfers below).`
-      : 'All selected uploads completed!';
+      : 'All uploads completed!';
     document.getElementById('upload-buttons').hidden = true;
     document.getElementById('upload-progress').hidden = true;
-    document.getElementById('upload-file').disabled = false;
-    document.getElementById('start-upload').disabled = false;
-    if (fileInput) fileInput.value = '';
+    document.getElementById('start-upload').hidden = true;
     renderTransfers();
     if (completed > 0) refreshListing();
     return;
   }
+  queueStarting = true;
   upload.state = 'uploading';
   upload.paused = false;
   upload.cancelled = false;
   upload.error = '';
-  document.getElementById('start-upload').disabled = true;
-  document.getElementById('upload-file').disabled = true;
+  upload.samples = [];
+  document.getElementById('start-upload').hidden = true;
   document.getElementById('upload-progress').hidden = false;
   document.getElementById('upload-buttons').hidden = false;
   document.getElementById('pause-upload').disabled = false;
   document.getElementById('resume-upload').disabled = true;
   document.getElementById('transfer-manager').open = true;
+  document.getElementById('upload-status').textContent = `Checking ${upload.file.name}…`;
+  renderTransfers();
 
-  // Query server first so interrupted uploads automatically resume from saved bytes.
-  try {
-    const stQs = new URLSearchParams({upload_id: upload.id, path: upload.path, name: upload.file.name, total: String(upload.file.size)});
-    const resp = await fetch(transferBase + '/upload_status?' + stQs.toString(), {credentials: 'same-origin', cache: 'no-store'});
-    if (resp.ok) {
-      const st = await resp.json();
-      if (typeof st.offset === 'number' && st.offset > 0 && st.offset < upload.file.size) {
-        upload.offset = st.offset;
-        upload.startOffset = st.offset;
-        if (st.name) upload.savedAs = st.name;
-      }
-    }
-  } catch (_) {}
+  await syncUploadOffset(upload);
+  queueStarting = false;
+  if (!upload || upload.paused || upload.cancelled) return;
 
-  upload.started = Date.now();
-  upload.startOffset = upload.offset;
   if (upload.offset > 0) {
-    updateUploadStatus(upload, upload.offset, true);
+    upload.samples = [{t: Date.now(), b: upload.offset}];
+    updateUploadStatus(upload, upload.offset);
     document.getElementById('upload-status').textContent = `Resuming ${upload.file.name} from ${Math.round(upload.offset / upload.file.size * 100)}%…`;
   } else {
+    upload.samples = [{t: Date.now(), b: 0}];
     document.getElementById('upload-progress').value = 0;
-    document.getElementById('upload-status').textContent = `Uploading ${upload.file.name}…`;
+    document.getElementById('upload-status').textContent = `Starting ${upload.file.name} (${formatBytes(upload.file.size)})…`;
   }
   renderTransfers();
   uploadNext();
@@ -2304,23 +2616,29 @@ async function beginNextUpload() {
 async function uploadNext() {
   if (!upload || upload.paused || upload.cancelled) return;
   const u = upload;
-  const end = u.file.size === 0 ? 0 : Math.min(u.offset + CHUNK, u.file.size);
+  const end = u.file.size === 0 ? 0 : Math.min(u.offset + (u.chunkSize || INIT_CHUNK), u.file.size);
   const chunk = u.file.slice(u.offset, end);
+  const chunkStarted = Date.now();
   const qs = new URLSearchParams({path: u.path, name: u.file.name, upload_id: u.id, offset: String(u.offset), total: String(u.file.size)});
   try {
     const result = await sendChunk(u, qs, chunk);
     if (result.resync) {
       u.offset = result.offset;
-      u.startOffset = result.offset;
-      u.started = Date.now();
+      u.samples = [{t: Date.now(), b: u.offset}];
       if (!u.paused) uploadNext();
       else document.getElementById('upload-status').textContent = `Paused at ${u.file.size ? Math.round(u.offset / u.file.size * 100) : 0}%`;
       return;
     }
+    const elapsedSec = Math.max((Date.now() - chunkStarted) / 1000, 0.05);
+    const chunkRate = chunk.size / elapsedSec;
+    if (chunk.size > 0) {
+      const target = Math.round((chunkRate * 3.5) / MIN_CHUNK) * MIN_CHUNK;
+      u.chunkSize = Math.max(MIN_CHUNK, Math.min(MAX_CHUNK, target || INIT_CHUNK));
+    }
     u.offset = result.offset;
     u.retries = 0;
     if (result.name) u.savedAs = result.name;
-    updateUploadStatus(u, u.offset, true);
+    updateUploadStatus(u, u.offset);
     if (result.complete) {
       u.state = 'completed';
       u.progress = 100;
@@ -2328,17 +2646,22 @@ async function uploadNext() {
         ? `${u.file.name} uploaded as “${u.savedAs}”`
         : `${u.file.name} complete`;
       renderTransfers();
+      refreshListing();
       beginNextUpload();
     } else {
-      renderTransfers();
       uploadNext();
     }
   } catch (error) {
     if (error.name === 'AbortError') return;
-    if (!error.permanent && !u.paused && !u.cancelled && (u.retries = (u.retries || 0) + 1) <= 12) {
-      const waitMs = Math.min(15000, 1000 * Math.pow(1.5, u.retries - 1));
-      document.getElementById('upload-status').textContent = `Connection hiccup — resuming automatically (${u.retries}/12)…`;
-      setTimeout(() => { if (upload === u && !u.paused && !u.cancelled) uploadNext(); }, waitMs);
+    u.chunkSize = Math.max(MIN_CHUNK, Math.floor((u.chunkSize || INIT_CHUNK) / 2 / MIN_CHUNK) * MIN_CHUNK);
+    if (!error.permanent && !u.paused && !u.cancelled && (u.retries = (u.retries || 0) + 1) <= 15) {
+      const waitMs = Math.min(12000, 700 * Math.pow(1.45, u.retries - 1));
+      document.getElementById('upload-status').textContent = `Connection hiccup — syncing & resuming (${u.retries}/15)…`;
+      setTimeout(async () => {
+        if (upload !== u || u.paused || u.cancelled) return;
+        await syncUploadOffset(u);
+        if (upload === u && !u.paused && !u.cancelled) uploadNext();
+      }, waitMs);
       return;
     }
     u.error = error.message;
@@ -2362,12 +2685,12 @@ function sendChunk(u, qs, chunk) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(); u.xhr = xhr;
     xhr.open('PUT', transferBase + '/upload_chunk?' + qs.toString(), true);
-    xhr.timeout = 45000;
+    xhr.timeout = Math.max(60000, Math.round(chunk.size / 4096) * 1000);
     xhr.upload.onprogress = event => {
       if (!event.lengthComputable) return;
       const transferred = u.offset + event.loaded;
       const now = Date.now();
-      if (now - u.lastUiUpdate >= 250 || transferred >= u.file.size) { u.lastUiUpdate = now; updateUploadStatus(u, transferred, false); }
+      if (now - u.lastUiUpdate >= 200 || transferred >= u.file.size) { u.lastUiUpdate = now; updateUploadStatus(u, transferred); }
     };
     xhr.onload = () => {
       let result;
@@ -2381,8 +2704,10 @@ function sendChunk(u, qs, chunk) {
       if (xhr.status >= 200 && xhr.status < 300) resolve(result);
       else if (result.resync) resolve(result);
       else {
-        const failure = new Error(result.error || `Upload failed (${xhr.status})`);
-        failure.permanent = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429) || xhr.status === 507;
+        const msg = result.error || `Upload failed (${xhr.status})`;
+        const transientMsg = /ended early|timed out/i.test(msg);
+        const failure = new Error(msg);
+        failure.permanent = !transientMsg && ((xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429) || xhr.status === 507);
         reject(failure);
       }
     };
@@ -2393,16 +2718,29 @@ function sendChunk(u, qs, chunk) {
   });
 }
 
+function formatDuration(sec) {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
 function updateUploadStatus(u, transferred) {
+  const now = Date.now();
+  u.samples = u.samples || [];
+  u.samples.push({t: now, b: transferred});
+  while (u.samples.length > 2 && now - u.samples[0].t > 4000) u.samples.shift();
+  const base = u.samples[0];
+  const dt = Math.max((now - base.t) / 1000, 0.15);
+  const speed = Math.max(0, transferred - base.b) / dt;
+  const remaining = speed > 100 ? Math.max(0, Math.round((u.file.size - transferred) / speed)) : 0;
   const total = Math.max(u.file.size, 1);
-  const seconds = Math.max((Date.now() - u.started) / 1000, 0.1);
-  const speed = Math.max(0, transferred - (u.startOffset || 0)) / seconds;
-  const remaining = speed ? Math.max(0, Math.round((u.file.size - transferred) / speed)) : 0;
   const percent = u.file.size === 0 ? 100 : Math.min(100, Math.round(transferred / total * 100));
   document.getElementById('upload-progress').value = percent;
   document.getElementById('upload-status').textContent = u.file.size === 0
     ? `Uploading ${u.file.name} (empty file)…`
-    : `${percent}% · ${formatBytes(transferred)} of ${formatBytes(u.file.size)} · ${formatBytes(speed)}/s · ~${remaining}s left`;
+    : `${u.file.name} · ${percent}% (${formatBytes(transferred)} / ${formatBytes(u.file.size)}) · ${formatBytes(speed)}/s${remaining ? ` · ~${formatDuration(remaining)} left` : ''}`;
   u.progress = percent; u.speed = speed; u.remaining = remaining; renderTransfers();
 }
 
@@ -2411,10 +2749,14 @@ function renderTransfers() {
   const total = transferJobs.length, done = transferJobs.filter(j => j.state === 'completed').length;
   const combined = transferJobs.reduce((sum, j) => sum + (j.state === 'completed' ? j.size : j.size * (j.progress || 0) / 100), 0);
   const bytes = transferJobs.reduce((sum, j) => sum + j.size, 0);
-  summary.textContent = total ? `Transfers: ${done}/${total} complete · ${formatBytes(combined)} of ${formatBytes(bytes)}` : 'Transfers: idle';
+  const active = transferJobs.find(j => j.state === 'uploading');
+  summary.textContent = total
+    ? `Transfers: ${done}/${total} complete · ${formatBytes(combined)} of ${formatBytes(bytes)}${active && active.speed ? ` · ${formatBytes(active.speed)}/s` : ''}`
+    : 'Transfers: idle';
   list.innerHTML = transferJobs.map(j => {
-    const label = j.error ? `error: ${escapeHtml(j.error)}` : `${j.state}${j.progress != null ? ` · ${j.progress}%` : ''}${j.speed && j.state === 'uploading' ? ` · ${formatBytes(j.speed)}/s` : ''}`;
-    return `<div class=transfer-row><strong>${escapeHtml(j.name)}</strong><span class='badge badge-${j.state}'>${label}</span></div>`;
+    const pct = j.state === 'completed' ? 100 : (j.progress || 0);
+    const label = j.error ? `error: ${escapeHtml(j.error)}` : `${j.state} · ${pct}%${j.speed && j.state === 'uploading' ? ` · ${formatBytes(j.speed)}/s` : ''}`;
+    return `<div class=transfer-row><div class=tinfo><strong>${escapeHtml(j.name)}</strong><div class=tbar><div class=tfill style='width:${pct}%'></div></div></div><span class='badge badge-${j.state}'>${label}</span></div>`;
   }).join('') || 'Nothing is transferring.';
 }
 
@@ -2424,16 +2766,17 @@ function pauseUpload() {
   offlinePaused = false;
   upload.paused = true; upload.state = 'paused';
   if (upload.xhr) upload.xhr.abort();
-  document.getElementById('upload-status').textContent = `Paused at ${upload.file.size ? Math.round(upload.offset / upload.file.size * 100) : 0}%`;
+  document.getElementById('upload-status').textContent = `Paused ${upload.file.name} at ${upload.file.size ? Math.round(upload.offset / upload.file.size * 100) : 0}%`;
   document.getElementById('pause-upload').disabled = true;
   document.getElementById('resume-upload').disabled = false;
   renderTransfers();
 }
-function resumeUpload() {
+async function resumeUpload() {
   if (!upload) return;
   offlinePaused = false;
   upload.paused = false; upload.state = 'uploading'; upload.retries = 0;
-  upload.started = Date.now(); upload.startOffset = upload.offset;
+  await syncUploadOffset(upload);
+  upload.samples = [{t: Date.now(), b: upload.offset}];
   document.getElementById('pause-upload').disabled = false;
   document.getElementById('resume-upload').disabled = true;
   renderTransfers();
@@ -2450,8 +2793,6 @@ async function cancelUpload() {
   document.getElementById('upload-progress').value = 0;
   document.getElementById('upload-progress').hidden = true;
   document.getElementById('upload-buttons').hidden = true;
-  document.getElementById('upload-file').disabled = false;
-  document.getElementById('start-upload').disabled = false;
   if (fileInput) fileInput.value = '';
   upload = null;
   renderTransfers();
@@ -2619,7 +2960,7 @@ button:disabled{opacity:.5;cursor:not-allowed}.danger{background:var(--danger);c
 .upload-buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}[hidden]{display:none!important}
 progress{display:block;width:100%;height:12px;margin-top:10px;accent-color:var(--accent)}
 .transfer-manager{background:var(--surface);border:1px solid var(--border);border-radius:12px;margin-top:12px;padding:10px 14px}
-.transfer-manager summary{cursor:pointer;font-weight:600}.transfer-row{display:flex;justify-content:space-between;gap:12px;align-items:center;border-top:1px solid var(--border);padding:8px 0}
+.transfer-manager summary{cursor:pointer;font-weight:600}.transfer-row{display:flex;justify-content:space-between;gap:12px;align-items:center;border-top:1px solid var(--border);padding:8px 0}.tinfo{flex:1;min-width:0}.tinfo strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tbar{height:6px;background:var(--surface-alt);border-radius:999px;overflow:hidden;margin-top:5px}.tfill{height:100%;background:var(--accent);transition:width .2s}
 .badge{font-size:.82rem;padding:2px 8px;border-radius:999px;background:var(--surface-alt);color:var(--muted)}.badge-completed{background:var(--ok-bg);color:var(--ok-fg)}.badge-error{background:var(--danger-soft);color:var(--danger)}
 .table-wrap{margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);overflow:visible}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}
@@ -2660,6 +3001,7 @@ class App:
         self.cloudflared_path = None
         self.bind_host = "127.0.0.1"
         self.share_state: ShareState | None = None
+        self.mdns: MdnsResponder | None = None
         self.device_window = None
         self.device_tree = None
         self.device_poll_job = None
@@ -3270,7 +3612,21 @@ class App:
     def choose_folder(self):
         chosen = filedialog.askdirectory(title="Choose the folder to share")
         if chosen:
-            self.folder = Path(chosen).resolve()
+            candidate = Path(chosen).resolve()
+            try:
+                next(candidate.iterdir(), None)
+            except PermissionError:
+                messagebox.showerror(
+                    "Folder permission needed",
+                    f"Folder Share does not have permission to read:\n{candidate}\n\n"
+                    "On macOS, grant Terminal/Python access in System Settings → Privacy & Security → Files and Folders, "
+                    "or choose another folder.",
+                )
+                return
+            except OSError as exc:
+                messagebox.showerror("Cannot open folder", f"Could not open {candidate}.\n\nDetails: {exc}")
+                return
+            self.folder = candidate
             self.folder_label.config(text=str(self.folder))
             self.start_button.config(state="normal")
             self.status_var.set("Ready. Only this folder and its contents will be accessible.")
@@ -3418,34 +3774,49 @@ class App:
             return
         state = ShareState(self.folder, self.password)
         self.share_state = state
-        try:
-            self.bind_host = "0.0.0.0" if (not self.public_var.get() or self.lan_var.get()) else "127.0.0.1"
-            self.server = ReusableServer((self.bind_host, 0), FolderHandler)
-            self.server.share_state = state  # type: ignore[attr-defined]
-            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-            self.thread.start()
-        except OSError as exc:
-            self.server = None
+        lan_enabled = not self.public_var.get() or self.lan_var.get()
+        self.bind_host = "0.0.0.0" if lan_enabled else "127.0.0.1"
+        port_candidates = (80, 8080, 0) if lan_enabled else (0,)
+        last_exc: OSError | None = None
+        self.server = None
+        for candidate_port in port_candidates:
+            try:
+                self.server = ReusableServer((self.bind_host, candidate_port), FolderHandler)
+                break
+            except OSError as exc:
+                last_exc = exc
+        if self.server is None:
             self.share_state = None
             self.progress.stop()
             self.choose_button.config(state="normal")
             self.start_button.config(state="normal" if self.folder else "disabled")
             self.status_var.set("Sharing could not start. Nothing is being shared.")
-            messagebox.showerror("Could not start", f"The server could not start.\n\n{exc}")
+            messagebox.showerror("Could not start", f"The server could not start.\n\n{last_exc}")
             return
+        self.server.share_state = state  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
         port = self.server.server_address[1]
+        port_suffix = "" if port == 80 else f":{port}"
         ips = local_ips()
         primary_ip = ips[0] if ips else "127.0.0.1"
-        lan_url = f"http://{primary_ip}:{port}/"
-        extra_urls = [f"http://{ip}:{port}/" for ip in ips[1:3]]
-        lan_enabled = self.bind_host == "0.0.0.0"
+        lan_url = f"http://{primary_ip}{port_suffix}/"
+        extra_urls = [f"http://{ip}{port_suffix}/" for ip in ips[1:3]]
         self.server_port = port
         self.cloudflared_path = cloudflared_path
         self.tunnel_retry_count = 0
         self.lan_url = lan_url if lan_enabled else ""
+        mdns_url = ""
+        if lan_enabled and ips:
+            self.mdns = MdnsResponder("sharer.local")
+            if self.mdns.start(primary_ip):
+                mdns_url = f"http://sharer.local{port_suffix}/"
+            else:
+                self.mdns = None
         if lan_enabled:
-            extra_note = f" (also: {', '.join(extra_urls)})" if extra_urls else ""
-            self.local_url_var.set(f"Same Wi‑Fi / Hotspot: {lan_url}{extra_note}")
+            parts = ([mdns_url] if mdns_url else []) + [lan_url] + extra_urls
+            self.local_url_var.set("Same Wi‑Fi / Hotspot: " + "  ·  ".join(parts))
         else:
             self.local_url_var.set("")
         self.stop_button.config(state="normal")
@@ -3462,16 +3833,19 @@ class App:
             self._start_tunnel(port, cloudflared_path)
         else:
             self.progress.stop()
-            self.url_var.set(lan_url)
+            self.url_var.set(mdns_url or lan_url)
             self.qr_button.config(state="normal")
             self.password_label.config(text="Password is active and hidden.")
             if ips:
-                self.status_var.set("Offline / Same Wi‑Fi sharing is active. Share the link or QR code with someone on your Wi‑Fi or hotspot.")
+                self.status_var.set(f"Offline / Same Wi‑Fi sharing is active ({mdns_url or lan_url}). Share the link or QR code.")
             else:
                 self.status_var.set("⚠ No Wi‑Fi or LAN connection detected (showing 127.0.0.1 only). Connect to Wi‑Fi or turn on a hotspot so other devices can reach this folder.")
 
     def stop(self):
         self.tunnel_generation += 1  # cancels pending reconnects and timeouts
+        if self.mdns:
+            self.mdns.stop()
+            self.mdns = None
         if self.tunnel_process:
             try:
                 self.tunnel_process.terminate()
@@ -3576,7 +3950,10 @@ class App:
         def save_qr():
             dest = filedialog.asksaveasfilename(parent=qr_window, title="Save QR image", defaultextension=".png", initialfile="folder-share-qr.png", filetypes=[("PNG image", "*.png")])
             if dest:
-                shutil.copy2(image_path, dest)
+                try:
+                    _safe_copy_file(image_path, Path(dest))
+                except OSError as exc:
+                    messagebox.showerror("Could not save QR image", str(exc), parent=qr_window)
         ttk.Button(btn_row, text="Save PNG…", command=save_qr).pack(side="left")
 
     def _start_tunnel(self, port: int, cloudflared_path: str | None):
@@ -3600,11 +3977,13 @@ class App:
             self._handle_tunnel_failure(f"Could not launch cloudflared: {exc}")
             return
         self.progress.start(12)
-        threading.Thread(target=self._read_tunnel_output, args=(self.tunnel_process,), daemon=True).start()
-        self.window.after(30000, self._tunnel_timeout, generation)
+        threading.Thread(target=self._read_tunnel_output, args=(self.tunnel_process, generation), daemon=True).start()
+        self.window.after(60000, self._tunnel_timeout, generation)
 
-    def _read_tunnel_output(self, process):
+    def _read_tunnel_output(self, process, generation: int):
         announced = False
+        candidate_url = ""
+        registered = False
         try:
             for line in process.stdout:  # keep draining for the whole life of the process so its pipe never fills up
                 clean = line.strip()
@@ -3612,16 +3991,46 @@ class App:
                     self.tunnel_logs.append(clean)
                     if len(self.tunnel_logs) > 25:
                         self.tunnel_logs.pop(0)
-                if not announced:
+                if not candidate_url:
                     # cloudflared prints a Cloudflare terms URL before the real
                     # tunnel URL. Only accept the generated Quick Tunnel hostname.
                     match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com(?:/[^\s]*)?", line)
                     if match:
-                        announced = True
-                        self.ui(self._tunnel_ready, process, match.group(0).rstrip(".,)") + "/")
+                        candidate_url = match.group(0).rstrip(".,)") + "/"
+                        self.ui(self._tunnel_registering, process, candidate_url)
+                if candidate_url and not registered and "Registered tunnel connection" in line:
+                    registered = True
+                    announced = True
+                    threading.Thread(target=self._wait_for_tunnel_dns, args=(process, generation, candidate_url), daemon=True).start()
         except (OSError, ValueError):
             pass
+        if candidate_url and not registered and process.poll() is None:
+            announced = True
+            self.ui(self._tunnel_ready, process, candidate_url)
         self.ui(self._tunnel_ended, process, announced)
+
+    def _tunnel_registering(self, process, url: str):
+        if self.server and process is self.tunnel_process:
+            self.url_var.set("Finishing Cloudflare edge setup…")
+            self.status_var.set(f"Tunnel reserved ({url}) — waiting for DNS propagation so the link works immediately…")
+
+    def _wait_for_tunnel_dns(self, process, generation: int, url: str):
+        host = urlparse(url).hostname or ""
+        # Give Cloudflare a few seconds before polling so DoH caches don't hold negative TTLs.
+        for _ in range(5):
+            if not self.server or generation != self.tunnel_generation or process.poll() is not None:
+                return
+            time.sleep(1.0)
+        deadline = time.monotonic() + 35.0
+        while time.monotonic() < deadline:
+            if not self.server or generation != self.tunnel_generation or process.poll() is not None:
+                return
+            if host and _tunnel_dns_ready(host):
+                time.sleep(0.8)
+                break
+            time.sleep(2.0)
+        if self.server and generation == self.tunnel_generation and process.poll() is None:
+            self.ui(self._tunnel_ready, process, url)
 
     def _tunnel_ready(self, process, url: str):
         if self.server and process is self.tunnel_process:
@@ -3636,7 +4045,8 @@ class App:
     def _tunnel_ended(self, process, announced: bool):
         if not self.server or process is not self.tunnel_process:
             return  # stopped on purpose, or already replaced
-        detail = self.tunnel_logs[-1] if self.tunnel_logs else "tunnel process exited unexpectedly"
+        meaningful = [line for line in self.tunnel_logs if "ICMP proxy" not in line]
+        detail = meaningful[-1] if meaningful else (self.tunnel_logs[-1] if self.tunnel_logs else "tunnel process exited unexpectedly")
         if announced:
             self._handle_tunnel_failure(f"The active tunnel disconnected ({detail}).")
         else:
@@ -3648,7 +4058,7 @@ class App:
                 self.tunnel_process.terminate()
             except OSError:
                 pass
-            self._handle_tunnel_failure("Tunnel timed out after 30 seconds.")
+            self._handle_tunnel_failure("Tunnel timed out after 60 seconds.")
 
     def _handle_tunnel_failure(self, reason: str):
         if not self.server:

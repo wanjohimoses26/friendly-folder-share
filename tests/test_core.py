@@ -447,6 +447,41 @@ class CrossPlatformAndNewFeatureTests(unittest.TestCase):
                 self.assertFalse(desktop.exists())
                 self.assertFalse(icon.exists())
 
+    def test_mdns_responder_parses_query_and_builds_sharer_local_response(self):
+        mdns = sharer.MdnsResponder("sharer.local")
+        qname = sharer.MdnsResponder._encode_name("sharer.local")
+        query_pkt = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x01\x80\x01"
+        parsed = mdns.parse_queries(query_pkt)
+        self.assertEqual(parsed, [("sharer.local", 1, 0x8001)])
+        resp = mdns.build_response("192.168.1.42", ttl=120)
+        self.assertIn(qname, resp)
+        self.assertTrue(resp.endswith(b"\xc0\xa8\x01\x2a"))  # 192.168.1.42
+
+    def test_tunnel_dns_ready_parses_doh_answer(self):
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.read.return_value = b'{"Status": 0, "Answer": [{"data": "104.16.230.132"}]}'
+        with mock.patch.object(sharer.urllib.request, "urlopen", return_value=fake_resp):
+            self.assertTrue(sharer._tunnel_dns_ready("example.trycloudflare.com"))
+
+    def test_safe_rmtree_and_copy_handle_readonly_and_chmod_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            victim = root / "readonly_dir"
+            victim.mkdir()
+            ro_file = victim / "locked.txt"
+            ro_file.write_text("data", encoding="utf-8")
+            ro_file.chmod(0o444)
+            sharer._safe_rmtree(victim)
+            self.assertFalse(victim.exists())
+
+            src = root / "src.txt"
+            dst = root / "dst.txt"
+            src.write_text("hello", encoding="utf-8")
+            with mock.patch.object(sharer.shutil, "copystat", side_effect=PermissionError(1, "Operation not permitted")):
+                sharer._safe_copy_file(src, dst)
+            self.assertEqual(dst.read_text(encoding="utf-8"), "hello")
+
 
 if __name__ == "__main__":
     unittest.main()

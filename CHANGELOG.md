@@ -7,6 +7,15 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+### Fixed
+- File transfers for huge files (2 GB+): selecting or dropping files now starts uploading immediately instead of sitting idle as `queued`, uses persistent HTTP/1.1 keep-alive connections, adapts chunk size dynamically (256 KB on slow/mobile links up to 16 MB on fast Wi-Fi/LAN), uses a rolling speed/ETA window, resyncs mid-chunk progress on transient drops without restarting from zero, and supports files up to 16 GB.
+- Cloudflare tunnel link & QR reliability: waits for Cloudflare edge registration (`Registered tunnel connection`) and non-caching `1.1.1.1` DNS propagation before marking the tunnel/QR ready, avoiding initial `NXDOMAIN` errors when scanned immediately.
+- Permission handling (`Operation not permitted` / `EPERM`): safely handles `chmod`/`copystat` restrictions on FAT/exFAT/SMB/FUSE filesystems, deletes read-only files cleanly, retries transient file-replacement locks on uploads, falls back to a temporary data directory if `~/.friendly_folder_share` is unwritable, and checks folder read permissions upfront with clear OS guidance.
+
+### Added
+- Same-Wi-Fi `.local` domain (`http://sharer.local` / `http://sharer.local:8080`): zero-dependency mDNS responder with zero speed penalty (tries port 80 first, falling back cleanly to 8080/ephemeral port, alongside the LAN IP URL).
+- One-line install commands in `README.md` for Debian/Ubuntu, Fedora/RHEL, Arch/Manjaro, openSUSE, macOS, and Windows PowerShell.
+
 ## [2.7.0] - 2026-12-07
 
 ### Fixed
