@@ -25,6 +25,8 @@ import secrets
 import shutil
 import socket
 import socketserver
+import ssl
+import struct
 import subprocess
 import sys
 import tarfile
@@ -32,6 +34,101 @@ import tempfile
 import threading
 import time
 import traceback
+import zlib
+
+
+def _safe_print(*args, **kwargs) -> None:
+    """Print safely even when stdout/stderr is None (e.g. pythonw.exe on Windows)."""
+    stream = kwargs.get("file", sys.stdout)
+    if stream is None:
+        return
+    try:
+        print(*args, **kwargs)
+    except OSError:
+        pass
+
+
+def _read_os_release() -> dict[str, str]:
+    info: dict[str, str] = {}
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, _, value = line.partition("=")
+                info[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return info
+
+
+def _tkinter_install_plan() -> tuple[list[list[str]], str]:
+    """Return (commands_to_run, manual_instructions) for installing Tkinter on this OS."""
+    system = platform.system().lower()
+    if system == "linux":
+        os_info = _read_os_release()
+        distro_tokens = f"{os_info.get('ID', '')} {os_info.get('ID_LIKE', '')}".lower().split()
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        has_tty = bool(sys.stdin and getattr(sys.stdin, "isatty", lambda: False)())
+        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        prefix: list[str] = []
+        if not is_root:
+            if has_tty and shutil.which("sudo"):
+                prefix = ["sudo"]
+            elif has_gui and shutil.which("pkexec"):
+                prefix = ["pkexec"]
+
+        def cmd(*parts: str) -> list[str]:
+            return [*prefix, *parts]
+
+        can_elevate = is_root or bool(prefix)
+        if shutil.which("pacman") or any(d in distro_tokens for d in ("arch", "manjaro", "endeavouros", "cachyos", "garuda")):
+            if shutil.which("pacman") and can_elevate:
+                return [cmd("pacman", "-S", "--noconfirm", "--needed", "tk")], "Run: sudo pacman -S tk"
+            return [], "Install Tk with: sudo pacman -S tk"
+        if shutil.which("apt-get") or any(d in distro_tokens for d in ("debian", "ubuntu", "linuxmint", "pop", "kali", "zorin")):
+            if shutil.which("apt-get") and can_elevate:
+                return [cmd("apt-get", "update"), cmd("apt-get", "install", "-y", "python3-tk")], "Run: sudo apt-get update && sudo apt-get install -y python3-tk"
+            return [], "Install Tkinter with: sudo apt update && sudo apt install -y python3-tk"
+        if shutil.which("dnf") or any(d in distro_tokens for d in ("fedora", "rhel", "centos", "rocky", "almalinux", "nobara")):
+            if shutil.which("dnf") and can_elevate:
+                return [cmd("dnf", "install", "-y", "python3-tkinter")], "Run: sudo dnf install -y python3-tkinter"
+            if shutil.which("yum") and can_elevate:
+                return [cmd("yum", "install", "-y", "python3-tkinter")], "Run: sudo yum install -y python3-tkinter"
+            return [], "Install Tkinter with: sudo dnf install -y python3-tkinter"
+        if shutil.which("zypper") or any(d in distro_tokens for d in ("opensuse", "suse", "opensuse-leap", "opensuse-tumbleweed")):
+            if shutil.which("zypper") and can_elevate:
+                return [cmd("zypper", "--non-interactive", "install", "python3-tk")], "Run: sudo zypper install -y python3-tk"
+            return [], "Install Tkinter with: sudo zypper install -y python3-tk"
+        if shutil.which("apk") or "alpine" in distro_tokens:
+            if shutil.which("apk") and can_elevate:
+                return [cmd("apk", "add", "python3-tkinter")], "Run: sudo apk add python3-tkinter"
+            return [], "Install Tkinter with: sudo apk add python3-tkinter"
+        if shutil.which("xbps-install") or "void" in distro_tokens:
+            if shutil.which("xbps-install") and can_elevate:
+                return [cmd("xbps-install", "-Sy", "python3-tkinter")], "Run: sudo xbps-install -Sy python3-tkinter"
+            return [], "Install Tkinter with: sudo xbps-install -Sy python3-tkinter"
+        return [], "Install your distribution's Python Tkinter / Tk package (for example: python3-tk, python3-tkinter, or tk)."
+
+    if system == "darwin":
+        brew = shutil.which("brew") or next((p for p in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew") if Path(p).exists()), None)
+        exe_lower = sys.executable.lower()
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        if brew and ("/homebrew" in exe_lower or "/cellar/" in exe_lower or "/usr/local/" in exe_lower):
+            return [[brew, "install", f"python-tk@{ver}"]], f"Run: brew install python-tk@{ver} (or download Python from python.org)."
+        return [], "Install Python from python.org (which includes Tk/Tcl), or if using Homebrew run: brew install python-tk"
+
+    if system == "windows":
+        return [], "Re-run the Python installer from python.org, choose 'Modify', and make sure 'tcl/tk and IDLE' is ticked."
+    return [], "Install Python with Tk/Tcl included, then run this file again."
+
+
+def _show_missing_tk_alert(message: str) -> None:
+    """Display a native alert on Windows if launched without a console."""
+    if os.name == "nt" and sys.stdout is None:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, "Friendly Folder Share — Setup", 0x10)
+        except Exception:
+            pass
 
 
 def bootstrap_tkinter():
@@ -41,26 +138,30 @@ def bootstrap_tkinter():
         return
     except (ImportError, ModuleNotFoundError):
         pass
-    print("[Folder Share setup] Python's Tkinter GUI library is missing.", flush=True)
-    print("[Folder Share setup] I will try to install it now. Nothing is being shared.", flush=True)
-    system = platform.system().lower()
-    if system == "linux" and shutil.which("apt-get") and shutil.which("sudo"):
-        command = ["sudo", "apt-get", "install", "-y", "python3-tk"]
-    elif system == "linux" and shutil.which("dnf") and shutil.which("sudo"):
-        command = ["sudo", "dnf", "install", "-y", "python3-tkinter"]
-    else:
-        print("[Folder Share setup] Automatic installation is not available on this computer.", flush=True)
-        print("Install Python with Tk/Tcl included, then run this file again.", flush=True)
+    if any(arg in ("-h", "--help", "-v", "--version", "--install", "--uninstall") for arg in sys.argv[1:]):
         return
-    print("[Folder Share setup] Running: " + " ".join(command), flush=True)
+    _safe_print("[Folder Share setup] Python's Tkinter GUI library is missing.", flush=True)
+    commands, instructions = _tkinter_install_plan()
+    if not commands:
+        _safe_print("[Folder Share setup] Automatic installation is not available here.", flush=True)
+        _safe_print(instructions, flush=True)
+        _show_missing_tk_alert(f"Python Tkinter is missing.\n\n{instructions}")
+        return
+    _safe_print("[Folder Share setup] Installing Tkinter now. Nothing is being shared.", flush=True)
     try:
-        subprocess.run(command, check=True)
+        for command in commands:
+            _safe_print("[Folder Share setup] Running: " + " ".join(command), flush=True)
+            subprocess.run(command, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"[Folder Share setup] Installation did not finish: {exc}", flush=True)
-        print("Please install Python Tkinter from your operating system's app installer, then try again.", flush=True)
+        _safe_print(f"[Folder Share setup] Installation did not finish: {exc}", flush=True)
+        _safe_print(instructions, flush=True)
+        _show_missing_tk_alert(f"Tkinter installation did not finish.\n\n{instructions}")
         return
-    print("[Folder Share setup] Tkinter installed. Restarting the app…", flush=True)
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    _safe_print("[Folder Share setup] Tkinter installed. Restarting the app…", flush=True)
+    if os.name == "nt":
+        subprocess.Popen([sys.executable, *sys.argv])
+        raise SystemExit(0)
+    os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 if __name__ == "__main__":
@@ -105,6 +206,13 @@ PENDING_UPDATE_PATH = CLOUDFLARED_DIR / "pending-update.json"
 ROLLBACK_NOTICE_PATH = CLOUDFLARED_DIR / "rollback-notice.txt"
 BACKUP_DIR = CLOUDFLARED_DIR / "backups"
 MAX_UPDATE_BYTES = 2 * 1024 * 1024
+APP_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="14" fill="#1769d1"/>'
+    '<path d="M12 20a4 4 0 0 1 4-4h11l5 5h16a4 4 0 0 1 4 4v21a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V20z" fill="#fff"/>'
+    '<path d="M32 28l-7 7h4.5v8h5v-8H39l-7-7z" fill="#1769d1"/>'
+    '</svg>'
+)
 
 
 def version_tuple(value: str) -> tuple[int, ...]:
@@ -127,6 +235,30 @@ def parse_release(release: dict) -> dict | None:
     return {"tag": tag, "version": tag.lstrip("v"), "notes": shown, "source": assets["sharer.py"], "checksum": assets["sharer.py.sha256"], "min_version": minimum.group(1) if minimum else "", "critical": critical}
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """Return an SSL context, falling back to system/certifi CA bundles (fixes python.org on macOS)."""
+    ctx = ssl.create_default_context()
+    try:
+        stats = ctx.cert_store_stats()
+        if stats.get("x509_ca", 0) > 0:
+            return ctx
+    except Exception:
+        pass
+    for candidate in ("/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/cert.pem"):
+        if Path(candidate).is_file():
+            try:
+                ctx.load_verify_locations(cafile=candidate)
+                return ctx
+            except OSError:
+                pass
+    try:
+        import certifi  # type: ignore[import-not-found]
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
 def fetch_latest_release() -> dict | None:
     """Ask GitHub for a newer stable release. Silent on any failure (offline etc.).
     Uses an ETag, and keeps a cached copy of the release so a 304 'not modified'
@@ -140,7 +272,7 @@ def fetch_latest_release() -> dict | None:
         request.add_header("If-None-Match", cache["etag"])
     release = None
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=10, context=_ssl_context()) as response:
             release = json.loads(response.read().decode("utf-8"))
             etag = response.headers.get("ETag")
             if etag:
@@ -161,7 +293,7 @@ def _download_release_asset(url: str) -> bytes:
     approved_hosts = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
     if parsed.scheme != "https" or parsed.hostname not in approved_hosts:
         raise ValueError("The update source is not an approved GitHub download host.")
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "FriendlyFolderShare"}), timeout=30) as response:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "FriendlyFolderShare"}), timeout=30, context=_ssl_context()) as response:
         final_host = urlparse(response.geturl()).hostname
         if final_host not in approved_hosts:
             raise ValueError("The update download was redirected to an unapproved host.")
@@ -290,11 +422,21 @@ def launcher_installed() -> bool:
     return any(path.exists() for path in launcher_paths())
 
 
+def _linux_desktop_paths() -> tuple[Path, Path]:
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    desktop = data_home / "applications" / "friendly-folder-share.desktop"
+    icon = data_home / "icons" / "hicolor" / "scalable" / "apps" / "friendly-folder-share.svg"
+    return desktop, icon
+
+
 def uninstall_sharer_command() -> None:
-    """Remove the launcher and the PATH lines this app added to shell startup files."""
+    """Remove the launcher, desktop shortcut, and PATH lines added by this app."""
     for path in launcher_paths():
         path.unlink(missing_ok=True)
     if os.name != "nt":
+        desktop, icon = _linux_desktop_paths()
+        desktop.unlink(missing_ok=True)
+        icon.unlink(missing_ok=True)
         for startup in (Path.home() / ".profile", Path.home() / ".bashrc", Path.home() / ".zshrc", Path.home() / ".config" / "fish" / "config.fish"):
             try:
                 text = startup.read_text(encoding="utf-8")
@@ -306,21 +448,25 @@ def uninstall_sharer_command() -> None:
 
 
 def install_sharer_command() -> str:
-    """Install the per-user `sharer` launcher without requiring admin rights."""
+    """Install the per-user `sharer` terminal launcher without requiring admin rights."""
     if os.name == "nt":
         destinations = [Path.home() / "bin" / f"{LAUNCH_COMMAND}.cmd"]
         content = f'@echo off\n"{sys.executable}" "{Path(__file__).resolve()}" %*\n'
     else:
-        destinations = [Path.home() / ".local" / "bin" / LAUNCH_COMMAND, Path.home() / "bin" / LAUNCH_COMMAND]
+        destinations = [Path.home() / ".local" / "bin" / LAUNCH_COMMAND]
+        if (Path.home() / "bin").exists():
+            destinations.append(Path.home() / "bin" / LAUNCH_COMMAND)
         content = f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" "$@"\n'
     for destination in destinations:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not destination.exists() or destination.read_text(encoding="utf-8", errors="ignore") != content:
             destination.write_text(content, encoding="utf-8")
-            if os.name != "nt": destination.chmod(0o700)
+            if os.name != "nt":
+                destination.chmod(0o700)
     launcher_dirs = sorted({str(destination.parent) for destination in destinations})
     if os.name == "nt":
         try:
+            import ctypes
             import winreg
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
                 try:
@@ -329,29 +475,49 @@ def install_sharer_command() -> str:
                     current_path, value_type = "", winreg.REG_EXPAND_SZ
                 entries = [item for item in current_path.split(os.pathsep) if item]
                 known = {item.casefold() for item in entries}
+                changed = False
                 for directory in launcher_dirs:
                     if directory.casefold() not in known:
                         entries.append(directory)
                         known.add(directory.casefold())
-                winreg.SetValueEx(key, "Path", 0, value_type, os.pathsep.join(entries))
-        except (ImportError, OSError):
+                        changed = True
+                if changed:
+                    winreg.SetValueEx(key, "Path", 0, value_type, os.pathsep.join(entries))
+                    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 2000, None)
+        except (ImportError, OSError, AttributeError):
             pass
     else:
         posix_line = 'export PATH="$HOME/.local/bin:$HOME/bin:$PATH"'
         fish_line = 'set -gx PATH "$HOME/.local/bin" "$HOME/bin" $PATH'
-        for startup_file, line in (
+        active_shell = Path(os.environ.get("SHELL", "")).name
+        candidates: list[tuple[Path, str]] = [
             (Path.home() / ".profile", posix_line),
             (Path.home() / ".bashrc", posix_line),
             (Path.home() / ".zshrc", posix_line),
             (Path.home() / ".config" / "fish" / "config.fish", fish_line),
-        ):
+        ]
+        # Only touch files that already exist or match the active shell.
+        for startup_file, line in candidates:
+            is_active = (
+                (active_shell == "bash" and startup_file.name == ".bashrc")
+                or (active_shell == "zsh" and startup_file.name == ".zshrc")
+                or (active_shell == "fish" and startup_file.name == "config.fish")
+                or startup_file.name == ".profile"
+            )
+            if not (startup_file.exists() or is_active):
+                continue
             try:
                 startup_file.parent.mkdir(parents=True, exist_ok=True)
                 existing = startup_file.read_text(encoding="utf-8", errors="ignore") if startup_file.exists() else ""
                 if line not in existing:
-                    startup_file.write_text(existing.rstrip() + "\n\n# Folder Share launcher\n" + line + "\n", encoding="utf-8")
+                    prefix = existing.rstrip() + "\n\n" if existing.strip() else ""
+                    startup_file.write_text(prefix + "# Folder Share launcher\n" + line + "\n", encoding="utf-8")
             except OSError:
                 pass
+        # Remove any broken/dummy desktop shortcut left by earlier builds.
+        desktop, icon = _linux_desktop_paths()
+        desktop.unlink(missing_ok=True)
+        icon.unlink(missing_ok=True)
     return str(destinations[0])
 
 
@@ -374,14 +540,37 @@ def should_show_command_notice(command_path: str) -> bool:
     return bool(command_path) and not launcher_installed() and not declined
 
 
+def _trim_log_file() -> None:
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
+            tail = LOG_PATH.read_bytes()[-512 * 1024:]
+            LOG_PATH.write_bytes(tail)
+    except OSError:
+        pass
+
+
+def _ensure_gui_session() -> None:
+    if platform.system().lower() == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        _safe_print(
+            "No graphical desktop session detected (DISPLAY and WAYLAND_DISPLAY are not set).\n"
+            "Run Folder Share inside a desktop session, or connect with X11/Wayland forwarding.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
 def detach_from_terminal() -> None:
     """Relaunch a terminal-launched GUI in the background with file logging."""
-    if os.environ.get("FFS_DETACHED") == "1":
-        CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+    CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+    _trim_log_file()
+    if os.environ.get("FFS_DETACHED") == "1" or sys.stdout is None or sys.stderr is None:
         log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
-        sys.stdin = open(os.devnull, "r")
+        if sys.stdin is None or os.environ.get("FFS_DETACHED") == "1":
+            sys.stdin = open(os.devnull, "r")
         sys.stdout = log
         sys.stderr = log
+        return
+    if os.environ.get("FFS_FOREGROUND") == "1" or "--foreground" in sys.argv or "--no-detach" in sys.argv:
         return
     try:
         attached = bool(sys.stdout and sys.stdout.isatty())
@@ -389,8 +578,13 @@ def detach_from_terminal() -> None:
         attached = False
     if not attached:
         return
-    CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+    _ensure_gui_session()
+    exe = sys.executable
+    if os.name == "nt":
+        pythonw = Path(exe).with_name("pythonw.exe")
+        if pythonw.exists():
+            exe = str(pythonw)
+    command = [exe, str(Path(__file__).resolve()), *sys.argv[1:]]
     environment = os.environ.copy()
     environment["FFS_DETACHED"] = "1"
     log = LOG_PATH.open("a", encoding="utf-8", buffering=1)
@@ -403,7 +597,7 @@ def detach_from_terminal() -> None:
         subprocess.Popen(command, **kwargs)
     finally:
         log.close()
-    print(f"Folder Share is running independently in the background. Logs: {LOG_PATH}")
+    _safe_print(f"Folder Share is running in the background. Logs: {LOG_PATH}")
     raise SystemExit(0)
 
 
@@ -411,16 +605,43 @@ def cloudflared_asset_name() -> tuple[str, str]:
     """Return the official GitHub release asset and local filename."""
     system = platform.system().lower()
     machine = platform.machine().lower()
-    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "arm"}.get(machine)
-    if not arch:
-        raise RuntimeError(f"This computer's processor ({machine}) is not supported automatically.")
     if system == "windows":
+        arch = {"x86_64": "amd64", "amd64": "amd64", "arm64": "amd64", "aarch64": "amd64", "x86": "386", "i386": "386", "i686": "386"}.get(machine)
+        if not arch:
+            raise RuntimeError(f"This computer's processor ({machine}) is not supported automatically.")
         return f"cloudflared-windows-{arch}.exe", "cloudflared.exe"
     if system == "darwin":
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+        if not arch:
+            raise RuntimeError(f"This Mac processor ({machine}) is not supported automatically.")
         return f"cloudflared-darwin-{arch}.tgz", "cloudflared"
     if system == "linux":
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "arm", "armv6l": "arm", "armhf": "armhf", "i386": "386", "i686": "386", "x86": "386"}.get(machine)
+        if not arch:
+            raise RuntimeError(f"This computer's processor ({machine}) is not supported automatically.")
         return f"cloudflared-linux-{arch}", "cloudflared"
     raise RuntimeError(f"This operating system ({system}) is not supported automatically.")
+
+
+def find_cloudflared() -> str | None:
+    """Locate an existing cloudflared binary on PATH or common system/user locations."""
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    filename = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    local_bin = CLOUDFLARED_DIR / filename
+    if local_bin.is_file() and (os.name == "nt" or os.access(local_bin, os.X_OK)):
+        return str(local_bin)
+    if os.name != "nt":
+        for candidate in (
+            Path("/opt/homebrew/bin/cloudflared"),
+            Path("/usr/local/bin/cloudflared"),
+            Path.home() / ".local" / "bin" / "cloudflared",
+            Path("/usr/bin/cloudflared"),
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
 
 
 def ensure_cloudflared(status_callback=None) -> str:
@@ -429,27 +650,32 @@ def ensure_cloudflared(status_callback=None) -> str:
         if status_callback:
             status_callback(text, fraction)
 
-    existing = shutil.which("cloudflared")
+    existing = find_cloudflared()
     if existing:
         return existing
     asset, filename = cloudflared_asset_name()
     CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
     destination = CLOUDFLARED_DIR / filename
-    if destination.exists() and os.access(destination, os.X_OK):
-        return str(destination)
     report("Checking the secure internet component…", 0.02)
-    api_request = urllib.request.Request(
-        "https://api.github.com/repos/cloudflare/cloudflared/releases/latest",
-        headers={"User-Agent": "FriendlyFolderShare/1.0", "Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(api_request, timeout=30) as response:
-        release = json.loads(response.read().decode("utf-8"))
-    download_url = next((item["browser_download_url"] for item in release.get("assets", []) if item.get("name") == asset), None)
-    if not download_url or not download_url.startswith("https://"):
+    download_url = None
+    try:
+        api_request = urllib.request.Request(
+            "https://api.github.com/repos/cloudflare/cloudflared/releases/latest",
+            headers={"User-Agent": "FriendlyFolderShare/1.0", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(api_request, timeout=20, context=_ssl_context()) as response:
+            release = json.loads(response.read().decode("utf-8"))
+        download_url = next((item["browser_download_url"] for item in release.get("assets", []) if item.get("name") == asset), None)
+    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        download_url = None
+    if not download_url:
+        # Fallback avoids GitHub API rate-limits on shared Wi-Fi/CGNAT networks.
+        download_url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
+    if not download_url.startswith("https://"):
         raise RuntimeError(f"The official download for {asset} was not found.")
     temporary = destination.with_suffix(destination.suffix + ".download")
     try:
-        with urllib.request.urlopen(urllib.request.Request(download_url, headers={"User-Agent": "FriendlyFolderShare/1.0"}), timeout=120) as response, temporary.open("wb") as output:
+        with urllib.request.urlopen(urllib.request.Request(download_url, headers={"User-Agent": "FriendlyFolderShare/1.0"}), timeout=120, context=_ssl_context()) as response, temporary.open("wb") as output:
             total = int(response.headers.get("Content-Length", "0") or 0)
             downloaded = 0
             started = time.monotonic()
@@ -471,14 +697,12 @@ def ensure_cloudflared(status_callback=None) -> str:
         report("Finishing secure component setup…", 0.99)
         if asset.endswith(".tgz"):
             with tarfile.open(temporary, "r:gz") as archive:
-                member = next((item for item in archive.getmembers() if item.name.endswith("/cloudflared") or item.name == "cloudflared"), None)
-                if not member:
+                member = next((item for item in archive.getmembers() if item.isfile() and (item.name.endswith("/cloudflared") or item.name == "cloudflared")), None)
+                extracted_file = archive.extractfile(member) if member else None
+                if not extracted_file:
                     raise RuntimeError("The downloaded package did not contain the expected program.")
-                member.name = "cloudflared"
-                archive.extract(member, CLOUDFLARED_DIR)
-                extracted = CLOUDFLARED_DIR / "cloudflared"
-                if extracted != destination:
-                    extracted.replace(destination)
+                with extracted_file, destination.open("wb") as out:
+                    shutil.copyfileobj(extracted_file, out)
         else:
             temporary.replace(destination)
         if os.name != "nt":
@@ -488,25 +712,363 @@ def ensure_cloudflared(status_callback=None) -> str:
         temporary.unlink(missing_ok=True)
 
 
+class _QrEncoder:
+    """Minimal ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1-15)."""
+
+    # (data_codewords, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw)
+    _EC_M = {
+        1: (16, 10, 1, 16, 0, 0),
+        2: (28, 16, 1, 28, 0, 0),
+        3: (44, 26, 1, 44, 0, 0),
+        4: (64, 18, 2, 32, 0, 0),
+        5: (86, 24, 2, 43, 0, 0),
+        6: (108, 16, 4, 27, 0, 0),
+        7: (124, 18, 4, 31, 0, 0),
+        8: (154, 22, 2, 38, 2, 39),
+        9: (182, 22, 3, 36, 2, 37),
+        10: (216, 26, 4, 43, 1, 44),
+        11: (254, 30, 1, 50, 4, 51),
+        12: (290, 22, 6, 36, 2, 37),
+        13: (334, 22, 8, 37, 1, 38),
+        14: (365, 24, 4, 40, 5, 41),
+        15: (415, 24, 5, 41, 5, 42),
+    }
+    _ALIGN = {
+        1: (), 2: (6, 18), 3: (6, 22), 4: (6, 26), 5: (6, 30),
+        6: (6, 34), 7: (6, 22, 38), 8: (6, 24, 42), 9: (6, 26, 46), 10: (6, 28, 50),
+        11: (6, 30, 54), 12: (6, 32, 58), 13: (6, 34, 62), 14: (6, 26, 46, 66), 15: (6, 26, 48, 70),
+    }
+    _GF_EXP = [0] * 512
+    _GF_LOG = [0] * 256
+    _v = 1
+    for _i in range(255):
+        _GF_EXP[_i] = _v
+        _GF_EXP[_i + 255] = _v
+        _GF_LOG[_v] = _i
+        _v = ((_v << 1) ^ 0x11D) if (_v & 0x80) else (_v << 1)
+
+    @classmethod
+    def _gf_mul(cls, a: int, b: int) -> int:
+        return 0 if (a == 0 or b == 0) else cls._GF_EXP[cls._GF_LOG[a] + cls._GF_LOG[b]]
+
+    @classmethod
+    def _rs_gen_poly(cls, degree: int) -> list[int]:
+        poly = [1]
+        for i in range(degree):
+            nxt = [0] * (len(poly) + 1)
+            root = cls._GF_EXP[i]
+            for j, coeff in enumerate(poly):
+                nxt[j] ^= coeff
+                nxt[j + 1] ^= cls._gf_mul(coeff, root)
+            poly = nxt
+        return poly
+
+    @classmethod
+    def _rs_encode(cls, data: bytes, ec_len: int) -> list[int]:
+        gen = cls._rs_gen_poly(ec_len)
+        rem = list(data) + [0] * ec_len
+        for i in range(len(data)):
+            factor = rem[i]
+            if factor:
+                for j in range(1, len(gen)):
+                    rem[i + j] ^= cls._gf_mul(gen[j], factor)
+        return rem[len(data):]
+
+    @classmethod
+    def encode(cls, text: str) -> list[list[bool]]:
+        payload = text.encode("utf-8")
+        version = 0
+        for v in range(1, 16):
+            cc_bits = 8 if v <= 9 else 16
+            cap_bits = cls._EC_M[v][0] * 8
+            if 4 + cc_bits + len(payload) * 8 <= cap_bits:
+                version = v
+                break
+        if not version:
+            raise ValueError("QR payload is too long.")
+        data_cw, ec_cw, g1_b, g1_d, g2_b, g2_d = cls._EC_M[version]
+        bits: list[int] = [0, 1, 0, 0]  # Byte mode
+        cc_bits = 8 if version <= 9 else 16
+        for shift in range(cc_bits - 1, -1, -1):
+            bits.append((len(payload) >> shift) & 1)
+        for byte in payload:
+            for shift in range(7, -1, -1):
+                bits.append((byte >> shift) & 1)
+        cap_bits = data_cw * 8
+        for _ in range(min(4, cap_bits - len(bits))):
+            bits.append(0)
+        while len(bits) % 8:
+            bits.append(0)
+        codewords = [sum(bits[i + b] << (7 - b) for b in range(8)) for i in range(0, len(bits), 8)]
+        pad = (0xEC, 0x11)
+        while len(codewords) < data_cw:
+            codewords.append(pad[(len(codewords) - len(bits) // 8) % 2])
+
+        data_blocks: list[bytes] = []
+        ec_blocks: list[list[int]] = []
+        pos = 0
+        for count, length in ((g1_b, g1_d), (g2_b, g2_d)):
+            for _ in range(count):
+                blk = bytes(codewords[pos:pos + length])
+                pos += length
+                data_blocks.append(blk)
+                ec_blocks.append(cls._rs_encode(blk, ec_cw))
+
+        stream_bits: list[int] = []
+        max_d = max(len(b) for b in data_blocks)
+        for i in range(max_d):
+            for blk in data_blocks:
+                if i < len(blk):
+                    for s in range(7, -1, -1):
+                        stream_bits.append((blk[i] >> s) & 1)
+        for i in range(ec_cw):
+            for blk in ec_blocks:
+                for s in range(7, -1, -1):
+                    stream_bits.append((blk[i] >> s) & 1)
+
+        size = version * 4 + 17
+        grid = [[False] * size for _ in range(size)]
+        func = [[False] * size for _ in range(size)]
+
+        def set_fn(r: int, c: int, val: bool) -> None:
+            grid[r][c] = val
+            func[r][c] = True
+
+        # Finder patterns + separators
+        for fr, fc in ((0, 0), (0, size - 7), (size - 7, 0)):
+            for dr in range(-1, 8):
+                for dc in range(-1, 8):
+                    r, c = fr + dr, fc + dc
+                    if 0 <= r < size and 0 <= c < size:
+                        if 0 <= dr <= 6 and 0 <= dc <= 6:
+                            val = dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                        else:
+                            val = False
+                        set_fn(r, c, val)
+        # Alignment patterns
+        centers = cls._ALIGN[version]
+        for ar in centers:
+            for ac in centers:
+                if func[ar][ac]:
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        set_fn(ar + dr, ac + dc, max(abs(dr), abs(dc)) != 1)
+        # Timing patterns + dark module
+        for i in range(8, size - 8):
+            if not func[6][i]:
+                set_fn(6, i, i % 2 == 0)
+            if not func[i][6]:
+                set_fn(i, 6, i % 2 == 0)
+        set_fn(4 * version + 9, 8, True)
+        # Reserve format info
+        for i in range(9):
+            if i != 6:
+                func[8][i] = True
+                func[i][8] = True
+        for i in range(8):
+            func[8][size - 1 - i] = True
+            func[size - 1 - i][8] = True
+        # Version info (v >= 7)
+        if version >= 7:
+            rem = version
+            for _ in range(12):
+                rem = (rem << 1) ^ (0x1F25 if (rem >> 11) else 0)
+            ver_bits = (version << 12) | rem
+            for i in range(18):
+                bit = bool((ver_bits >> i) & 1)
+                a, b = i // 3, size - 11 + (i % 3)
+                set_fn(a, b, bit)
+                set_fn(b, a, bit)
+
+        # Place data bits
+        bit_idx = 0
+        up = True
+        col = size - 1
+        while col > 0:
+            if col == 6:
+                col -= 1
+            rows = range(size - 1, -1, -1) if up else range(size)
+            for r in rows:
+                for c in (col, col - 1):
+                    if not func[r][c]:
+                        grid[r][c] = bool(stream_bits[bit_idx]) if bit_idx < len(stream_bits) else False
+                        bit_idx += 1
+            col -= 2
+            up = not up
+
+        def mask_fn(m: int, r: int, c: int) -> bool:
+            if m == 0: return (r + c) % 2 == 0
+            if m == 1: return r % 2 == 0
+            if m == 2: return c % 3 == 0
+            if m == 3: return (r + c) % 3 == 0
+            if m == 4: return ((r // 2) + (c // 3)) % 2 == 0
+            if m == 5: return ((r * c) % 2) + ((r * c) % 3) == 0
+            if m == 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+            return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+
+        def apply_format(mat: list[list[bool]], mask_id: int) -> None:
+            fmt_data = mask_id  # ECC M = 00 -> 00_xxx
+            rem = fmt_data
+            for _ in range(10):
+                rem = (rem << 1) ^ (0x537 if (rem >> 9) else 0)
+            fmt = ((fmt_data << 10) | rem) ^ 0x5412
+            coords1 = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+            coords2 = [(size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8), (size - 5, 8), (size - 6, 8), (size - 7, 8), (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5), (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1)]
+            for i in range(15):
+                bit = bool((fmt >> (14 - i)) & 1)
+                r1, c1 = coords1[i]
+                r2, c2 = coords2[i]
+                mat[r1][c1] = bit
+                mat[r2][c2] = bit
+
+        def penalty(mat: list[list[bool]]) -> int:
+            score = 0
+            for r in range(size):
+                run_c = run_r = 1
+                for c in range(1, size):
+                    run_c = run_c + 1 if mat[r][c] == mat[r][c - 1] else 1
+                    if run_c == 5: score += 3
+                    elif run_c > 5: score += 1
+                    run_r = run_r + 1 if mat[c][r] == mat[c - 1][r] else 1
+                    if run_r == 5: score += 3
+                    elif run_r > 5: score += 1
+            for r in range(size - 1):
+                for c in range(size - 1):
+                    v = mat[r][c]
+                    if v == mat[r][c + 1] == mat[r + 1][c] == mat[r + 1][c + 1]:
+                        score += 3
+            p1, p2 = (True, False, True, True, True, False, True, False, False, False, False), (False, False, False, False, True, False, True, True, True, False, True)
+            for r in range(size):
+                row = mat[r]
+                col_vals = [mat[k][r] for k in range(size)]
+                for i in range(size - 10):
+                    s1 = tuple(row[i:i + 11])
+                    s2 = tuple(col_vals[i:i + 11])
+                    if s1 == p1 or s1 == p2: score += 40
+                    if s2 == p1 or s2 == p2: score += 40
+            dark = sum(1 for r in mat for v in r if v)
+            pct = abs(dark * 100 // (size * size) - 50) // 5
+            return score + pct * 10
+
+        best_grid = None
+        best_score = 10**9
+        for m in range(8):
+            cand = [[(grid[r][c] ^ mask_fn(m, r, c)) if not func[r][c] else grid[r][c] for c in range(size)] for r in range(size)]
+            apply_format(cand, m)
+            sc = penalty(cand)
+            if sc < best_score:
+                best_score = sc
+                best_grid = cand
+        return best_grid  # type: ignore[return-value]
+
+
+def _write_qr_png(matrix: list[list[bool]], destination: Path, scale: int = 8, border: int = 4) -> None:
+    """Write a crisp black-on-white PNG from a boolean QR matrix using stdlib zlib."""
+    n = len(matrix)
+    dim = (n + border * 2) * scale
+    raw = bytearray()
+    white_row = b"\x00" + b"\xff" * dim
+    for _ in range(border * scale):
+        raw.extend(white_row)
+    for row in matrix:
+        line = bytearray(b"\x00")
+        line.extend(b"\xff" * (border * scale))
+        for cell in row:
+            line.extend((b"\x00" if cell else b"\xff") * scale)
+        line.extend(b"\xff" * (border * scale))
+        for _ in range(scale):
+            raw.extend(line)
+    for _ in range(border * scale):
+        raw.extend(white_row)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+    destination.write_bytes(png)
+
+
+def _write_qr_ppm(matrix: list[list[bool]], destination: Path, scale: int = 8, border: int = 4) -> None:
+    """Write a binary PPM fallback for legacy Tk 8.5 installations."""
+    n = len(matrix)
+    dim = (n + border * 2) * scale
+    out = bytearray(f"P6\n{dim} {dim}\n255\n".encode("ascii"))
+    white_row = b"\xff\xff\xff" * dim
+    for _ in range(border * scale):
+        out.extend(white_row)
+    for row in matrix:
+        line = bytearray(b"\xff\xff\xff" * (border * scale))
+        for cell in row:
+            line.extend((b"\x00\x00\x00" if cell else b"\xff\xff\xff") * scale)
+        line.extend(b"\xff\xff\xff" * (border * scale))
+        for _ in range(scale):
+            out.extend(line)
+    for _ in range(border * scale):
+        out.extend(white_row)
+    destination.write_bytes(bytes(out))
+
+
 def make_qr_image(data: str, destination: Path, status_callback=None) -> Path:
-    """Create a QR image. Needs the optional 'qrcode' package (never installed silently)."""
-    try:
-        import qrcode
-    except ImportError:
-        raise RuntimeError("QR codes need the optional 'qrcode' package, which is not installed.\n\nTo enable it, run:\n    python3 -m pip install \"qrcode[pil]\"\nthen restart Folder Share. You can always just copy the link instead.")
+    """Create a QR PNG image using the built-in pure-Python QR encoder (zero dependencies)."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    qrcode.make(data).save(destination)
+    matrix = _QrEncoder.encode(data)
+    scale = 7 if len(matrix) <= 37 else (6 if len(matrix) <= 53 else 5)
+    _write_qr_png(matrix, destination, scale=scale, border=4)
     return destination
 
 
-def local_ip() -> str:
-    """Best-effort LAN IP discovery; falls back safely to localhost."""
+def local_ips() -> list[str]:
+    """Discover all non-loopback LAN/hotspot IPv4 addresses (works offline without internet)."""
+    found: list[str] = []
+
+    def add(candidate: str) -> None:
+        candidate = candidate.strip()
+        try:
+            addr = ipaddress.IPv4Address(candidate)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+            return
+        if candidate not in found:
+            found.append(candidate)
+
+    for target in (("8.8.8.8", 80), ("192.0.2.1", 80), ("10.255.255.255", 1), ("192.168.1.1", 80), ("192.168.43.1", 80), ("172.20.10.1", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(target)
+                add(sock.getsockname()[0])
+        except OSError:
+            pass
+
+    system = platform.system().lower()
+    if system == "linux" and shutil.which("ip"):
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+            for match in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", out):
+                add(match.group(1))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif system == "darwin" and shutil.which("ifconfig"):
+        try:
+            out = subprocess.check_output(["ifconfig"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+            for match in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", out):
+                add(match.group(1))
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("8.8.8.8", 80))
-            return sock.getsockname()[0]
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
     except OSError:
-        return "127.0.0.1"
+        pass
+    return found
+
+
+def local_ip() -> str:
+    """Best-effort primary LAN IP discovery; falls back safely to localhost."""
+    ips = local_ips()
+    return ips[0] if ips else "127.0.0.1"
 
 
 def safe_child(root: Path, relative: str) -> Path:
@@ -615,10 +1177,16 @@ def client_ip_for(peer: str, headers) -> str:
 def _entry_info(root: Path, item: Path):
     """(is_dir, size) for entries inside the shared folder, else None.
     Skips broken symlinks, unreadable entries and symlinks leaving the folder."""
+    stat_info = _entry_stat(root, item)
+    return (stat_info[0], stat_info[1]) if stat_info is not None else None
+
+
+def _entry_stat(root: Path, item: Path) -> tuple[bool, int, float] | None:
+    """(is_dir, size, mtime) for entries inside the shared folder, else None."""
     try:
         item.resolve().relative_to(root.resolve())
         stat = item.stat()
-        return item.is_dir(), stat.st_size
+        return item.is_dir(), stat.st_size, stat.st_mtime
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -655,7 +1223,23 @@ class ShareState:
         return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), self.salt, PBKDF2_ITERATIONS)
 
     def authenticate(self, supplied: str) -> bool:
-        return secrets.compare_digest(self._hash(supplied), self.password_hash)
+        with self.lock:
+            salt = self.salt
+            expected = self.password_hash
+        candidate = hashlib.pbkdf2_hmac("sha256", supplied.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+        return secrets.compare_digest(candidate, expected)
+
+    def update_password(self, new_password: str) -> int:
+        """Rotate password hash and revoke existing visitor sessions. Returns revoked session count."""
+        new_salt = secrets.token_bytes(16)
+        new_hash = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), new_salt, PBKDF2_ITERATIONS)
+        with self.lock:
+            self.salt = new_salt
+            self.password_hash = new_hash
+            revoked = sum(1 for item in self.sessions.values() if item.get("nickname"))
+            self.sessions.clear()
+            self.login_failures.clear()
+        return revoked
 
     def login_allowed(self, address: str) -> bool:
         now = time.time()
@@ -684,9 +1268,9 @@ class ShareState:
         if not upload_dir.is_dir():
             return
         cutoff = time.time() - UPLOAD_PART_MAX_AGE
-        for part in upload_dir.glob("*.part"):
+        for part in upload_dir.iterdir():
             try:
-                if part.stat().st_mtime < cutoff:
+                if part.suffix in {".part", ".json"} and part.stat().st_mtime < cutoff:
                     part.unlink(missing_ok=True)
             except OSError:
                 pass
@@ -778,6 +1362,26 @@ class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+_PREVIEW_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_PREVIEW_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+}
+_PREVIEW_TEXT_EXTS = {".txt", ".md", ".csv", ".json", ".log", ".py", ".js", ".css", ".yml", ".yaml", ".ini", ".cfg", ".sh"}
+_PREVIEW_TEXT_MAX = 256 * 1024
+
+
 class FolderHandler(http.server.BaseHTTPRequestHandler):
     server_version = "FriendlyFolderShare/1.0"
 
@@ -797,39 +1401,56 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
                 return value
         return None
 
+    def _write_safe(self, data: bytes) -> None:
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
+
     def _send_html(self, body: str, status=200, headers: dict[str, str] | None = None):
         data = body.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "same-origin")
-        if headers:
-            for key, value in headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "same-origin")
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
+            return
+        self._write_safe(data)
 
     def _send_json(self, value, status=200):
         data = json.dumps(value).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
+            return
+        self._write_safe(data)
 
     def _redirect(self, location: str, extra_headers=None):
-        self.send_response(303)
-        self.send_header("Location", location)
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
+        try:
+            self.send_response(303)
+            self.send_header("Location", location)
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    self.send_header(key, value)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
 
     def _origin_ok(self) -> bool:
         """Block cross-site form posts: Origin/Referer, when sent, must match Host."""
@@ -860,6 +1481,12 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/favicon.ico":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(APP_ICON_SVG.encode("utf-8"))))
+            self.end_headers()
+            return
         if not self.state.valid_session(self._cookie()):
             self.send_response(401)
             self.send_header("Content-Length", "0")
@@ -868,27 +1495,42 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/download":
             self._download(parse_qs(parsed.query).get("path", [""])[0], head_only=True)
             return
-        self.send_response(200 if parsed.path in {"/", "/browse", "/heartbeat"} else 404)
+        self.send_response(200 if parsed.path in {"/", "/browse", "/heartbeat", "/upload_status"} else 404)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _require_login(self) -> bool:
+    def _require_login(self, json_error: bool = False) -> bool:
         token = self._cookie()
         if self.state.valid_session(token):
             self.state.touch(token)
             session = self.state.session(token)
             if session and session.get("nickname") is None and not (self.command == "POST" and urlparse(self.path).path == "/nickname"):
-                self._send_html(nickname_page(), 403)
+                if json_error:
+                    self._send_json({"error": "Please choose a nickname before continuing."}, 403)
+                else:
+                    self._send_html(nickname_page(), 403)
                 return False
             return True
         parsed = urlparse(self.path)
         if self.command == "POST" and parsed.path == "/login":
             return False
-        self._send_html(login_page(), 401)
+        if json_error:
+            self._send_json({"error": "Your sign-in expired. Reload the page and sign in again."}, 401)
+        else:
+            self._send_html(login_page(), 401)
         return False
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/favicon.ico":
+            data = APP_ICON_SVG.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self._write_safe(data)
+            return
         if parsed.path == "/":
             token = self._cookie()
             if self.state.valid_session(token):
@@ -906,17 +1548,25 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
             self.state.forget(token)
             self._redirect("/", {"Set-Cookie": "ffs_session=; Max-Age=0; HttpOnly; SameSite=Strict"})
             return
-        if not self._require_login():
+        json_route = parsed.path in {"/heartbeat", "/upload_status"}
+        if not self._require_login(json_error=json_route):
             return
         if parsed.path == "/heartbeat":
             self._send_json({"ok": True})
+        elif parsed.path == "/upload_status":
+            self._upload_status(parse_qs(parsed.query))
         elif parsed.path == "/download":
             self._download(parse_qs(parsed.query).get("path", [""])[0])
+        elif parsed.path == "/preview":
+            self._preview(parse_qs(parsed.query).get("path", [""])[0])
         elif parsed.path == "/browse":
-            rel = parse_qs(parsed.query).get("path", [""])[0]
-            query = parse_qs(parsed.query).get("q", [""])[0]
+            qs = parse_qs(parsed.query)
+            rel = qs.get("path", [""])[0]
+            query = qs.get("q", [""])[0]
+            sort_by = qs.get("sort", ["name"])[0]
+            order = qs.get("order", ["asc"])[0]
             session = self.state.session(self._cookie()) or {}
-            self._send_html(file_page(self.state.folder, rel, nickname=session.get("nickname", ""), search_query=query, local_url=self._local_url()))
+            self._send_html(file_page(self.state.folder, rel, nickname=session.get("nickname", ""), search_query=query, local_url=self._local_url(), sort_by=sort_by, sort_order=order))
         else:
             self.send_error(404, "Not found")
 
@@ -961,7 +1611,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_html(nickname_page(error), 400)
             return
-        if not self._require_login():
+        if not self._require_login(json_error=(parsed.path == "/cancel_upload")):
             return
         if parsed.path == "/cancel_upload":
             upload_id = parse_qs(parsed.query).get("upload_id", [""])[0]
@@ -1019,10 +1669,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         if not self._origin_ok():
             self._send_json({"error": "This request was blocked for your safety. Reload the page and try again."}, 403)
             return
-        if not self.state.valid_session(self._cookie()):
-            self._send_json({"error": "Your sign-in expired. Reload the page and sign in again."}, 401)
-            return
-        if not self._require_login():
+        if not self._require_login(json_error=True):
             return
         if urlparse(self.path).path != "/upload_chunk":
             self.send_error(404)
@@ -1034,6 +1681,41 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             traceback.print_exc()
             self._send_json({"error": "The server could not process this upload chunk."}, 500)
+
+    def _upload_status(self, query):
+        upload_id = query.get("upload_id", [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", upload_id):
+            self._send_json({"error": "Invalid upload ID"}, 400)
+            return
+        try:
+            total = int(query.get("total", ["0"])[0])
+        except ValueError:
+            total = 0
+        temp_dir = self.state.folder / ".folder_share_uploads"
+        temp = temp_dir / (upload_id + ".part")
+        meta = temp_dir / (upload_id + ".json")
+        offset = 0
+        saved_name = ""
+        if temp.is_file():
+            try:
+                size = temp.stat().st_size
+                if 0 < size <= total:
+                    offset = size
+                else:
+                    temp.unlink(missing_ok=True)
+                    meta.unlink(missing_ok=True)
+            except OSError:
+                offset = 0
+        if offset and meta.is_file():
+            try:
+                saved_name = str(json.loads(meta.read_text(encoding="utf-8")).get("name", ""))
+            except (OSError, ValueError):
+                pass
+        with self.state.lock:
+            saved_name = saved_name or self.state.upload_names.get(upload_id, "")
+            if saved_name:
+                self.state.upload_names[upload_id] = saved_name
+        self._send_json({"offset": offset, "name": saved_name})
 
     def _upload_chunk(self, query):
         upload_id = query.get("upload_id", [""])[0]
@@ -1053,13 +1735,26 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
             total = int(query.get("total", ["0"])[0])
         except ValueError:
             raise ValueError("Invalid upload progress")
-        if total <= 0:
-            raise ValueError("That file is empty or its size is unknown.")
+        if total < 0:
+            raise ValueError("That file's size is unknown.")
         if total > MAX_UPLOAD_BYTES:
             raise ValueError(f"That file is larger than the {format_size(MAX_UPLOAD_BYTES)} limit.")
         if offset < 0 or offset > total:
             raise ValueError("Invalid upload offset")
         length = self._content_length()
+        if total == 0:
+            if offset != 0 or length != 0:
+                raise ValueError("Invalid upload chunk")
+            target_dir = safe_child(self.state.folder, relative)
+            if not target_dir.is_dir():
+                raise ValueError("That folder no longer exists, so the upload was stopped.")
+            destination = unique_path(target_dir, filename)
+            destination.write_bytes(b"")
+            with self.state.lock:
+                self.state.upload_names.pop(upload_id, None)
+                self.state.upload_locks.pop(upload_id, None)
+            self._send_json({"offset": 0, "complete": True, "name": destination.name})
+            return
         if length <= 0 or offset + length > total:
             raise ValueError("Invalid upload chunk")
         target_dir = safe_child(self.state.folder, relative)
@@ -1068,6 +1763,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         temp_dir = self.state.folder / ".folder_share_uploads"
         temp_dir.mkdir(exist_ok=True)
         temp = temp_dir / (upload_id + ".part")
+        meta = temp_dir / (upload_id + ".json")
         current = temp.stat().st_size if temp.exists() else 0
         if current != offset:
             self._send_json({"error": "Upload position updated on the server", "offset": current, "resync": True}, 409)
@@ -1080,9 +1776,19 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
             final_name = unique_path(target_dir, filename).name
             with self.state.lock:
                 self.state.upload_names[upload_id] = final_name
+            try:
+                meta.write_text(json.dumps({"name": final_name, "total": total}), encoding="utf-8")
+            except OSError:
+                pass
         else:
+            saved_meta = ""
+            if meta.is_file():
+                try:
+                    saved_meta = str(json.loads(meta.read_text(encoding="utf-8")).get("name", ""))
+                except (OSError, ValueError):
+                    pass
             with self.state.lock:
-                final_name = self.state.upload_names.get(upload_id) or unique_path(target_dir, filename).name
+                final_name = self.state.upload_names.get(upload_id) or saved_meta or unique_path(target_dir, filename).name
         try:
             with temp.open("ab") as output:
                 remaining = length
@@ -1095,6 +1801,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
                 temp.unlink(missing_ok=True)
+                meta.unlink(missing_ok=True)
                 self._send_json({"error": "The owner's disk is full, so the upload was cancelled."}, 507)
                 return
             raise
@@ -1102,6 +1809,7 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         if new_offset == total:
             destination = unique_path(target_dir, final_name)
             temp.replace(destination)
+            meta.unlink(missing_ok=True)
             with self.state.lock:
                 self.state.upload_names.pop(upload_id, None)
                 self.state.upload_locks.pop(upload_id, None)
@@ -1113,10 +1821,12 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", upload_id):
             self._send_json({"error": "Invalid upload ID"}, 400)
             return
-        temp = self.state.folder / ".folder_share_uploads" / (upload_id + ".part")
-        temp.unlink(missing_ok=True)
+        temp_dir = self.state.folder / ".folder_share_uploads"
+        (temp_dir / (upload_id + ".part")).unlink(missing_ok=True)
+        (temp_dir / (upload_id + ".json")).unlink(missing_ok=True)
         with self.state.lock:
             self.state.upload_names.pop(upload_id, None)
+            self.state.upload_locks.pop(upload_id, None)
         self._send_json({"cancelled": True})
 
     def _read_form(self) -> dict[str, list[str]]:
@@ -1124,6 +1834,48 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
         length = self._content_length(100_000)
         raw = self.rfile.read(length).decode("utf-8", "replace")
         return parse_qs(raw)
+
+    def _preview(self, relative: str):
+        try:
+            target = safe_child(self.state.folder, relative)
+            if not target.is_file():
+                raise FileNotFoundError
+            ext = target.suffix.lower()
+            size = target.stat().st_size
+        except (OSError, PermissionError):
+            self.send_error(404, "File not found")
+            return
+        ctype = _PREVIEW_IMAGE_TYPES.get(ext) or _PREVIEW_MEDIA_TYPES.get(ext)
+        if ctype:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.end_headers()
+            try:
+                with target.open("rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                self.close_connection = True
+            return
+        if ext in _PREVIEW_TEXT_EXTS and size <= _PREVIEW_TEXT_MAX:
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.end_headers()
+            self._write_safe(data)
+            return
+        self.send_error(415, "Preview unavailable for this file type")
 
     def _download(self, relative: str, head_only: bool = False):
         try:
@@ -1182,21 +1934,26 @@ class FolderHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True  # file vanished or unreadable mid-download
 
 
+_BRAND_SVG = '<svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1769d1"/><path d="M12 20a4 4 0 0 1 4-4h11l5 5h16a4 4 0 0 1 4 4v21a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V20z" fill="#fff"/><path d="M32 28l-7 7h4.5v8h5v-8H39l-7-7z" fill="#1769d1"/></svg>'
+
 
 def login_page(message="") -> str:
-    return f"""<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Sign in · Folder Share</title><style>{CSS}</style>
-<main class=card><h1>Folder Share</h1><p class=muted>Version {APP_VERSION}</p><p>Enter the password provided by the folder owner.</p>
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>Sign in · Folder Share</title><link rel=icon href=/favicon.ico><style>{CSS}</style>
+<main class=card><div class=brand-row>{_BRAND_SVG}<div><h1>Folder Share</h1><p class=muted>Version {APP_VERSION}</p></div></div>
+<p class=lead>Enter the password provided by the folder owner.</p>
 {('<div class=error>' + message + '</div>') if message else ''}
-<form method=post action=/login><label>Password<input type=password name=password autofocus required></label><button>Sign in</button></form></main>"""
+<form method=post action=/login><label>Password<div class=pw-wrap><input id=login-pw type=password name=password autofocus required autocomplete=current-password><button type=button class='btn-ghost pw-toggle' id=toggle-pw aria-label='Show password'>Show</button></div></label><button class=btn-primary type=submit>Sign in</button></form></main>
+<script>const b=document.getElementById('toggle-pw'),i=document.getElementById('login-pw');if(b&&i)b.addEventListener('click',()=>{{const s=i.type==='password';i.type=s?'text':'password';b.textContent=s?'Hide':'Show';}});</script>"""
 
 
 def nickname_page(message="") -> str:
-    return f"""<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Choose a nickname · Folder Share</title><style>{CSS}</style>
-<main class=card><h1>Almost ready</h1><p>Choose a nickname so the owner can tell connected devices apart.</p>
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>Choose a nickname · Folder Share</title><link rel=icon href=/favicon.ico><style>{CSS}</style>
+<main class=card><div class=brand-row>{_BRAND_SVG}<div><h1>Almost ready</h1><p class=muted>Step 2 of 2</p></div></div>
+<p class=lead>Choose a nickname so the owner can tell connected devices apart.</p>
 {('<div class=error>' + html.escape(message) + '</div>') if message else ''}
-<form method=post action=/nickname><label>Nickname<input name=nickname maxlength=32 minlength=2 autocomplete=nickname autofocus required placeholder='e.g. Wanjohi’s phone'></label><button>Continue</button></form>
+<form method=post action=/nickname><label>Nickname<input name=nickname maxlength=32 minlength=2 autocomplete=nickname autofocus required placeholder='e.g. Wanjohi’s phone'></label><button class=btn-primary type=submit>Continue</button></form>
 <p class=muted>Your nickname is only shown to the owner of this Folder Share session.</p></main>"""
 
 
@@ -1224,64 +1981,190 @@ def search_files(root: Path, query: str, limit: int = 200) -> list[tuple[Path, s
     return sorted(found, key=lambda pair: (not pair[0].is_dir(), pair[1].casefold()))
 
 
-def file_page(root: Path, relative: str, message="", nickname="", search_query="", local_url="") -> str:
+def _file_icon(name: str, is_dir: bool) -> str:
+    if is_dir:
+        return "📁"
+    ext = Path(name).suffix.lower()
+    if ext in _PREVIEW_IMAGE_TYPES or ext == ".svg":
+        return "🖼️"
+    if ext in {".mp4", ".mov", ".mkv", ".avi", ".webm"}:
+        return "🎬"
+    if ext in {".mp3", ".wav", ".ogg", ".flac", ".m4a"}:
+        return "🎵"
+    if ext in {".zip", ".tar", ".gz", ".7z", ".rar", ".bz2", ".xz"}:
+        return "📦"
+    if ext in {".pdf", ".doc", ".docx", ".odt", ".rtf"}:
+        return "📑"
+    if ext in {".py", ".js", ".ts", ".json", ".html", ".css", ".sh", ".md", ".yml", ".yaml"}:
+        return "💻"
+    return "📄"
+
+
+def _preview_kind(name: str, size: int) -> str:
+    ext = Path(name).suffix.lower()
+    if ext in _PREVIEW_IMAGE_TYPES:
+        return "image"
+    if ext in {".mp3", ".wav", ".ogg", ".m4a"}:
+        return "audio"
+    if ext in {".mp4", ".webm"}:
+        return "video"
+    if ext in _PREVIEW_TEXT_EXTS and size <= _PREVIEW_TEXT_MAX:
+        return "text"
+    return ""
+
+
+def _breadcrumbs_html(relative: str) -> str:
+    parts = [part for part in relative.split("/") if part] if relative else []
+    items = ["<a class=crumb href='/browse?path='>🏠 Shared folder</a>"]
+    acc = ""
+    for index, part in enumerate(parts):
+        acc = f"{acc}/{part}" if acc else part
+        if index == len(parts) - 1:
+            items.append(f"<span class='crumb current'>{html.escape(part)}</span>")
+        else:
+            items.append(f"<a class=crumb href='/browse?path={quote(acc)}'>{html.escape(part)}</a>")
+    return "<span class=crumb-sep>/</span>".join(items)
+
+
+def file_page(root: Path, relative: str, message="", nickname="", search_query="", local_url="", sort_by="name", sort_order="asc") -> str:
     try:
         current = safe_child(root, relative)
         if not current.is_dir():
             current = current.parent
-            relative = str(current.relative_to(root)).replace(os.sep, "/")
+            rel_candidate = str(current.relative_to(root)).replace(os.sep, "/")
+            relative = "" if rel_candidate == "." else rel_candidate
     except (PermissionError, OSError):
         current, relative = root, ""
+    sort_by = sort_by if sort_by in {"name", "size", "mtime"} else "name"
+    reverse = sort_order == "desc"
     try:
-        entries = search_files(root, search_query) if search_query else sorted((item for item in current.iterdir() if item.name not in RESERVED_NAMES), key=lambda p: (not p.is_dir(), p.name.lower()))
+        raw_entries = search_files(root, search_query) if search_query else [(item, "") for item in current.iterdir() if item.name not in RESERVED_NAMES]
     except OSError:
-        entries = []
+        raw_entries = []
         message = message or "This folder could not be read."
-    rows = []
-    for entry in entries:
-        item, found_rel = entry if search_query else (entry, "")
-        info = _entry_info(root, item)
-        if info is None:
-            continue  # broken or escaping symlink, unreadable file
-        is_dir, size = info
+    enriched: list[tuple[Path, str, bool, int, float]] = []
+    for entry in raw_entries:
+        item, found_rel = entry
+        stat_info = _entry_stat(root, item)
+        if stat_info is None:
+            continue
+        is_dir, size, mtime = stat_info
         rel = found_rel if search_query else str(item.relative_to(root)).replace(os.sep, "/")
+        enriched.append((item, rel, is_dir, size, mtime))
+    if sort_by == "size":
+        enriched.sort(key=lambda e: (not e[2], e[3] if not e[2] else 0, e[0].name.casefold()), reverse=reverse)
+        enriched.sort(key=lambda e: not e[2])  # folders stay grouped above files
+    elif sort_by == "mtime":
+        enriched.sort(key=lambda e: (e[4], e[0].name.casefold()), reverse=reverse)
+        enriched.sort(key=lambda e: not e[2])
+    else:
+        enriched.sort(key=lambda e: e[0].name.casefold(), reverse=reverse)
+        enriched.sort(key=lambda e: not e[2])
+
+    folder_count = sum(1 for e in enriched if e[2])
+    file_count = len(enriched) - folder_count
+    total_bytes = sum(e[3] for e in enriched if not e[2])
+
+    rows = []
+    for item, rel, is_dir, size, mtime in enriched:
         name = html.escape(item.name)
         safe_rel = html.escape(rel)
+        icon = _file_icon(item.name, is_dir)
+        mod_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+        size_text = "Folder" if is_dir else format_size(size)
         question = "Delete this folder and everything in it?" if is_dir else "Delete this file?"
-        forms = (f"<form class=inline method=post action=/rename><input type=hidden name=path value='{safe_rel}'><input name=name placeholder='New name' required><button>Rename</button></form> "
-                 f"<form class=inline method=post action=/delete onsubmit=\"return confirm('{question}')\"><input type=hidden name=path value='{safe_rel}'><button class=danger>Delete</button></form>")
+        q_rel = quote(rel)
+        preview = "" if is_dir else _preview_kind(item.name, size)
+        sub_meta = f"<div class=mobile-meta>{size_text} · {mod_text}</div>"
+        if search_query and "/" in rel:
+            parent_hint = html.escape(str(Path(rel).parent).replace(os.sep, "/"))
+            sub_meta = f"<div class=mobile-meta>{parent_hint} · {size_text} · {mod_text}</div>"
         if is_dir:
-            rows.append(f"<tr><td>📁 <a href='/browse?path={quote(rel)}'>{name}</a></td><td>Folder</td><td>{forms}</td></tr>")
+            name_cell = f"<div class=name-wrap><span class=ficon>{icon}</span><div><a class=item-link href='/browse?path={q_rel}'>{name}</a>{sub_meta}</div></div>"
+            primary_item = f"<a class=menu-item href='/browse?path={q_rel}'>📂 Open folder</a>"
         else:
-            rows.append(f"<tr><td>📄 {name}</td><td>{format_size(size)}</td><td><a class=button href='/download?path={quote(rel)}' download>Download</a> {forms}</td></tr>")
-    parent = ""
-    if relative:
-        parent_rel = str(Path(relative).parent).replace(os.sep, "/")
-        if parent_rel == ".": parent_rel = ""
-        parent = f"<a href='/browse?path={quote(parent_rel)}'>← Parent folder</a>"
-    crumb = html.escape(relative or "Shared folder")
-    local_note = f"<div id=connection-note class=connection-note data-local-url='{html.escape(local_url)}'><strong>Checking connection…</strong><span id=connection-detail>Choosing the fastest safe route for this device.</span><a id=local-link href='{html.escape(local_url)}'>Use the direct same-Wi‑Fi address</a></div>" if local_url else ""
-    page_script = UPLOAD_JS.replace("__LOCAL_BASE__", json.dumps(local_url))
-    search_box = f"<form class=search-form method=get action=/browse><input type=hidden name=path value='{html.escape(relative)}'><input name=q value='{html.escape(search_query)}' placeholder='Search files and folders' aria-label='Search files and folders'><button>Search</button>{('<a href=/browse?path=' + quote(relative) + '>Clear</a>') if search_query else ''}</form>"
-    identity = f"<span class=muted>Signed in as <strong>{html.escape(nickname)}</strong></span>" if nickname else ""
-    return f"""<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Folder Share · {crumb}</title><style>{CSS}</style><main>
-<header><div><h1>Folder Share</h1>{identity}</div><a href=/logout>Sign out</a></header>
-{('<div class=notice>' + message + '</div>') if message else ''}{local_note}<p>{parent}</p><h2>📂 {crumb}</h2>
+            name_cell = f"<div class=name-wrap><span class=ficon>{icon}</span><div><a class=item-link href='/download?path={q_rel}' download>{name}</a>{sub_meta}</div></div>"
+            preview_item = f"<button type=button class=menu-item data-action=preview data-url='/preview?path={q_rel}' data-kind='{preview}' data-name='{name}' data-download='/download?path={q_rel}'>👁 Preview</button>" if preview else ""
+            primary_item = f"{preview_item}<a class=menu-item href='/download?path={q_rel}' download>⬇ Download</a>"
+        copy_item = "" if is_dir else f"<button type=button class=menu-item data-action=copy-link data-url='/download?path={q_rel}'>🔗 Copy link</button>"
+        menu_html = (
+            "<div class=row-menu>"
+            "<button type=button class=burger-btn aria-label='File actions' aria-expanded=false data-action=toggle-menu>☰</button>"
+            "<div class=dropdown hidden>"
+            f"{primary_item}{copy_item}"
+            f"<button type=button class=menu-item data-action=open-rename data-path='{safe_rel}' data-name='{name}'>✏️ Rename</button>"
+            f"<form class=menu-form method=post action=/delete data-confirm='{question}'><input type=hidden name=path value='{safe_rel}'><button type=submit class='menu-item menu-danger'>🗑️ Delete</button></form>"
+            "</div></div>"
+        )
+        rows.append(f"<tr><td>{name_cell}</td><td class=col-size>{size_text}</td><td class=col-date>{mod_text}</td><td class=col-actions>{menu_html}</td></tr>")
 
-{search_box}
-	<section class=actions><div class=upload-box><label for=upload-file>Choose one or more files</label><input id=upload-file type=file multiple data-path='{html.escape(relative)}' onchange="selectFile(this, this.dataset.path)"><button id=start-upload onclick="startUpload()">Upload selected files</button><div id=upload-status class=muted>Choose files, then press Upload selected files.</div><progress id=upload-progress max=100 value=0 hidden></progress><div id=upload-buttons class=upload-buttons hidden><button id=pause-upload onclick="pauseUpload()">Pause</button><button id=resume-upload onclick="resumeUpload()" disabled>Resume</button><button id=cancel-upload class=danger onclick="cancelUpload()">Cancel</button></div></div><form method=post action=/mkdir><input type=hidden name=path value='{html.escape(relative)}'><input name=name placeholder='New folder name' required><button>New folder</button></form></section><details id=transfer-manager class=transfer-manager><summary id=transfer-summary>Transfers: idle</summary><div id=transfer-list class=muted>Nothing is transferring.</div></details><p class=muted>Edits here happen immediately in the selected folder on the owner’s computer.</p>
-<table><tr><th>Name</th><th>Size</th><th>Actions</th></tr>{''.join(rows) or '<tr><td colspan=3 class=muted>This folder is empty.</td></tr>'}</table><footer>Folder Share v{APP_VERSION} · Browser and AI tools can use this page with the URL and password.</footer></main>{page_script}"""
+    local_note = (
+        f"<div id=connection-note class=connection-note data-local-url='{html.escape(local_url)}'>"
+        "<div><strong>Checking connection…</strong><div id=connection-detail class=muted>Choosing the fastest safe route for this device.</div></div>"
+        f"<a id=local-link class=btn-soft href='{html.escape(local_url)}'>Use direct same-Wi‑Fi</a></div>"
+        if local_url else ""
+    )
+    page_script = UPLOAD_JS.replace("__LOCAL_BASE__", json.dumps(local_url)).replace("__CURRENT_PATH__", json.dumps(relative))
+    safe_rel_curr = html.escape(relative)
+    search_box = (
+        f"<form class=search-form method=get action=/browse>"
+        f"<input type=hidden name=path value='{safe_rel_curr}'>"
+        f"<input type=hidden name=sort value='{sort_by}'><input type=hidden name=order value='{html.escape(sort_order)}'>"
+        f"<input name=q value='{html.escape(search_query)}' placeholder='Search files and folders…' aria-label='Search files and folders'>"
+        f"<button type=submit class=btn-soft>Search</button>"
+        f"{('<a class=btn-ghost href=/browse?path=' + quote(relative) + '>Clear</a>') if search_query else ''}"
+        f"</form>"
+    )
+    sort_options = "".join(
+        f"<option value='{val}'{' selected' if sort_by == val else ''}>{label}</option>"
+        for val, label in (("name", "Sort: Name"), ("size", "Sort: Size"), ("mtime", "Sort: Modified"))
+    )
+    order_options = "".join(
+        f"<option value='{val}'{' selected' if sort_order == val else ''}>{label}</option>"
+        for val, label in (("asc", "Ascending"), ("desc", "Descending"))
+    )
+    sort_form = (
+        f"<form class=sort-form method=get action=/browse>"
+        f"<input type=hidden name=path value='{safe_rel_curr}'>"
+        f"{('<input type=hidden name=q value=' + chr(39) + html.escape(search_query) + chr(39) + '>') if search_query else ''}"
+        f"<select name=sort aria-label='Sort by' data-autosubmit>{sort_options}</select>"
+        f"<select name=order aria-label='Sort order' data-autosubmit>{order_options}</select>"
+        f"</form>"
+    )
+    identity = f"<span class=user-pill>👤 {html.escape(nickname)}</span>" if nickname else ""
+    stats = f"{folder_count} folder{'s' if folder_count != 1 else ''}, {file_count} file{'s' if file_count != 1 else ''}" + (f" · {format_size(total_bytes)}" if file_count else "")
+    breadcrumbs = _breadcrumbs_html(relative)
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>Folder Share · {html.escape(relative or 'Shared folder')}</title><link rel=icon href=/favicon.ico><style>{CSS}</style><main>
+<header class=topbar><div class=brand-row>{_BRAND_SVG}<div><h1>Folder Share</h1><div class=header-meta><span class=version-pill>v{APP_VERSION}</span>{identity}</div></div></div><div class=top-actions><a class=btn-ghost href='/browse?path={quote(relative)}'>↻ Refresh</a><a class=btn-ghost href=/logout>Sign out</a></div></header>
+{('<div class=notice>' + message + '</div>') if message else ''}{local_note}
+<nav class=breadcrumbs aria-label='Folder path'>{breadcrumbs}</nav>
+<div class=folder-bar><h2>📂 {html.escape(Path(relative).name or 'Shared folder')}</h2><span class=muted>{stats}</span></div>
+<section class=toolbar>{search_box}{sort_form}<form class=mkdir-form method=post action=/mkdir><input type=hidden name=path value='{safe_rel_curr}'><input name=name placeholder='New folder name' required><button type=submit class=btn-primary>+ New folder</button></form></section>
+<section id=upload-zone class=upload-zone>
+<div class=upload-head><div><strong>Upload files</strong><div class=muted>Drag &amp; drop files here or browse. Uploads resume automatically if the connection drops.</div></div><div class=upload-pick><label class=btn-soft for=upload-file>Choose files</label><input id=upload-file type=file multiple data-path='{safe_rel_curr}' hidden><button id=start-upload type=button class=btn-primary>Upload</button></div></div>
+<div id=upload-status class=muted>No files selected yet.</div>
+<progress id=upload-progress max=100 value=0 hidden></progress>
+<div id=upload-buttons class=upload-buttons hidden><button id=pause-upload type=button class=btn-soft>Pause</button><button id=resume-upload type=button class=btn-soft disabled>Resume</button><button id=cancel-upload type=button class=danger>Cancel</button></div>
+</section>
+<details id=transfer-manager class=transfer-manager><summary id=transfer-summary>Transfers: idle</summary><div id=transfer-list class=muted>Nothing is transferring.</div></details>
+<div class=table-wrap><table><thead><tr><th>Name</th><th class=col-size>Size</th><th class=col-date>Modified</th><th class=col-actions>Actions</th></tr></thead><tbody id=file-tbody>{''.join(rows) or '<tr><td colspan=4 class=empty-row>This folder is empty.</td></tr>'}</tbody></table></div>
+<footer>Folder Share v{APP_VERSION} · Changes appear immediately on the owner’s computer.</footer></main>
+<div id=rename-modal class=modal hidden role=dialog aria-modal=true aria-labelledby=rename-title><div class=modal-card><h3 id=rename-title>Rename item</h3><form method=post action=/rename id=rename-modal-form><input type=hidden name=path id=rename-path><label>New name<input name=name id=rename-input required></label><div class=modal-actions><button type=button class=btn-ghost id=rename-cancel>Cancel</button><button type=submit class=btn-primary>Save name</button></div></form></div></div>
+<div id=preview-modal class=modal hidden role=dialog aria-modal=true aria-labelledby=preview-title><div class='modal-card preview-card'><div class=preview-head><h3 id=preview-title>Preview</h3><div class=preview-actions><a id=preview-download class=btn-soft download>Download</a><button type=button class=btn-ghost id=preview-close>Close</button></div></div><div id=preview-body class=preview-body></div></div></div>
+{page_script}"""
 
 
 UPLOAD_JS = """<script>
 let upload = null;
 let uploadQueue = [];
 let transferJobs = [];
-// Smaller chunks make progress and pause/resume responsive on slow mobile links.
 const CHUNK = 2 * 1024 * 1024;
 const LOCAL_BASE = __LOCAL_BASE__;
+const CURRENT_PATH = __CURRENT_PATH__;
 const transferBase = '';
+let offlinePaused = false;
+
 function updateConnectionNotice() {
   const note = document.getElementById('connection-note'); if (!note || !LOCAL_BASE) return;
   const detail = document.getElementById('connection-detail'), link = document.getElementById('local-link');
@@ -1290,129 +2173,489 @@ function updateConnectionNotice() {
     if (onLocal) {
       note.className = 'connection-note local';
       note.querySelector('strong').textContent = '✓ Connected directly over local Wi‑Fi';
-      detail.textContent = 'Transfers stay on this network for the best speed.';
+      detail.textContent = 'Transfers stay on this network for maximum speed.';
       link.hidden = true;
     } else {
       note.className = 'connection-note internet';
       note.querySelector('strong').textContent = '✓ Connected through the secure internet link';
-      detail.textContent = 'If this device is on the same Wi‑Fi, the direct link may be faster.';
+      detail.textContent = 'On the same Wi‑Fi? Switch to the direct link for faster transfers.';
       link.hidden = false;
     }
   } catch (_) { note.querySelector('strong').textContent = 'Connection ready'; }
 }
 updateConnectionNotice();
-function selectFile(input, path) {
-  if (!input.files.length) return;
-  uploadQueue = Array.from(input.files).map(file => ({file, name:file.name, size:file.size, path, id: null, offset: 0, paused: false, cancelled: false, xhr: null, started: 0, lastUiUpdate: 0, state: 'queued'}));
+
+function fileFingerprint(path, file) {
+  const raw = `${path}|${file.name}|${file.size}|${file.lastModified || 0}`;
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return 'ffs_' + h1.toString(36) + '_' + h2.toString(36) + '_' + file.size.toString(36);
+}
+
+function queueFiles(files, path) {
+  if (!files || !files.length) return;
+  const newJobs = Array.from(files).map(file => ({
+    file, name: file.name, size: file.size, path,
+    id: fileFingerprint(path, file), offset: 0, startOffset: 0,
+    paused: false, cancelled: false, xhr: null, started: 0, lastUiUpdate: 0,
+    progress: 0, speed: 0, remaining: 0, state: 'queued', error: ''
+  }));
+  if (upload && upload.state === 'uploading') {
+    uploadQueue.push(...newJobs);
+  } else {
+    uploadQueue = newJobs;
+    upload = null;
+  }
   transferJobs = uploadQueue;
-  upload = null;
   document.getElementById('start-upload').disabled = false;
-  document.getElementById('upload-status').textContent = `${uploadQueue.length} file${uploadQueue.length === 1 ? '' : 's'} ready to upload`;
+  document.getElementById('upload-status').textContent = `${uploadQueue.filter(j => j.state === 'queued').length} file(s) ready — press Upload to start.`;
   renderTransfers();
 }
+
+const fileInput = document.getElementById('upload-file');
+if (fileInput) {
+  fileInput.addEventListener('change', () => queueFiles(fileInput.files, fileInput.dataset.path || CURRENT_PATH));
+}
+const dropZone = document.getElementById('upload-zone');
+if (dropZone) {
+  ['dragenter', 'dragover'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add('dragover'); }));
+  ['dragleave', 'drop'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
+  dropZone.addEventListener('drop', e => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      queueFiles(e.dataTransfer.files, CURRENT_PATH);
+    }
+  });
+}
+
+document.getElementById('start-upload')?.addEventListener('click', startUpload);
+document.getElementById('pause-upload')?.addEventListener('click', pauseUpload);
+document.getElementById('resume-upload')?.addEventListener('click', resumeUpload);
+document.getElementById('cancel-upload')?.addEventListener('click', cancelUpload);
+
 function startUpload() {
-  if (!uploadQueue.length) { document.getElementById('upload-status').textContent = 'Choose one or more files first, then press Upload selected files.'; document.getElementById('upload-file').focus(); return; }
+  if (!uploadQueue.length) {
+    document.getElementById('upload-status').textContent = 'Choose or drop files first, then press Upload.';
+    fileInput?.click();
+    return;
+  }
   beginNextUpload();
 }
-function beginNextUpload() {
+
+async function beginNextUpload() {
   upload = uploadQueue.find(item => item.state === 'queued' || item.state === 'paused');
-  if (!upload) { document.getElementById('upload-status').textContent = 'All selected uploads completed.'; document.getElementById('upload-buttons').hidden = true; renderTransfers(); return; }
+  if (!upload) {
+    const completed = uploadQueue.filter(j => j.state === 'completed').length;
+    const failed = uploadQueue.filter(j => j.state === 'error').length;
+    document.getElementById('upload-status').textContent = failed
+      ? `Finished: ${completed} uploaded, ${failed} failed (see Transfers below).`
+      : 'All selected uploads completed!';
+    document.getElementById('upload-buttons').hidden = true;
+    document.getElementById('upload-progress').hidden = true;
+    document.getElementById('upload-file').disabled = false;
+    document.getElementById('start-upload').disabled = false;
+    if (fileInput) fileInput.value = '';
+    renderTransfers();
+    if (completed > 0) refreshListing();
+    return;
+  }
   upload.state = 'uploading';
-  upload.id = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
-  upload.offset = 0; upload.paused = false; upload.cancelled = false; upload.started = Date.now();
+  upload.paused = false;
+  upload.cancelled = false;
+  upload.error = '';
   document.getElementById('start-upload').disabled = true;
   document.getElementById('upload-file').disabled = true;
   document.getElementById('upload-progress').hidden = false;
-  document.getElementById('upload-progress').value = 0;
   document.getElementById('upload-buttons').hidden = false;
+  document.getElementById('pause-upload').disabled = false;
   document.getElementById('resume-upload').disabled = true;
-  document.getElementById('upload-status').textContent = `0% · 0 B of ${formatBytes(upload.file.size)} · measuring speed…`;
+  document.getElementById('transfer-manager').open = true;
+
+  // Query server first so interrupted uploads automatically resume from saved bytes.
+  try {
+    const stQs = new URLSearchParams({upload_id: upload.id, path: upload.path, name: upload.file.name, total: String(upload.file.size)});
+    const resp = await fetch(transferBase + '/upload_status?' + stQs.toString(), {credentials: 'same-origin', cache: 'no-store'});
+    if (resp.ok) {
+      const st = await resp.json();
+      if (typeof st.offset === 'number' && st.offset > 0 && st.offset < upload.file.size) {
+        upload.offset = st.offset;
+        upload.startOffset = st.offset;
+        if (st.name) upload.savedAs = st.name;
+      }
+    }
+  } catch (_) {}
+
+  upload.started = Date.now();
+  upload.startOffset = upload.offset;
+  if (upload.offset > 0) {
+    updateUploadStatus(upload, upload.offset, true);
+    document.getElementById('upload-status').textContent = `Resuming ${upload.file.name} from ${Math.round(upload.offset / upload.file.size * 100)}%…`;
+  } else {
+    document.getElementById('upload-progress').value = 0;
+    document.getElementById('upload-status').textContent = `Uploading ${upload.file.name}…`;
+  }
   renderTransfers();
   uploadNext();
 }
+
 async function uploadNext() {
   if (!upload || upload.paused || upload.cancelled) return;
-  const u = upload, end = Math.min(u.offset + CHUNK, u.file.size), chunk = u.file.slice(u.offset, end);
-  if (!u.offset) document.getElementById('upload-status').textContent = `0% · 0 B of ${formatBytes(u.file.size)} · measuring speed…`;
-  const qs = new URLSearchParams({path:u.path, name:u.file.name, upload_id:u.id, offset:String(u.offset), total:String(u.file.size)});
+  const u = upload;
+  const end = u.file.size === 0 ? 0 : Math.min(u.offset + CHUNK, u.file.size);
+  const chunk = u.file.slice(u.offset, end);
+  const qs = new URLSearchParams({path: u.path, name: u.file.name, upload_id: u.id, offset: String(u.offset), total: String(u.file.size)});
   try {
     const result = await sendChunk(u, qs, chunk);
-    if (result.resync) { u.offset = result.offset; if (!u.paused) uploadNext(); else document.getElementById('upload-status').textContent = `Paused at ${Math.round(u.offset/u.file.size*100)}%`; return; }
-    u.offset = result.offset; u.retries = 0;
-    if (result.name) u.savedAs = result.name;
-    updateUploadStatus(u, u.offset, true);
-    if (result.complete) { upload.state = 'completed'; document.getElementById('upload-status').textContent = upload.savedAs && upload.savedAs !== upload.file.name ? `${upload.file.name} uploaded as “${upload.savedAs}” (a file with that name already existed)` : `${upload.file.name} complete`; renderTransfers(); beginNextUpload(); }
-    else { renderTransfers(); uploadNext(); }
-  } catch (error) {
-    if (error.name === 'AbortError') return;
-    if (!error.permanent && !u.paused && !u.cancelled && (u.retries = (u.retries || 0) + 1) <= 5) {
-      document.getElementById('upload-status').textContent = `Connection problem. Retrying (${u.retries}/5)…`;
-      setTimeout(() => { if (upload === u && !u.paused && !u.cancelled) uploadNext(); }, Math.min(16000, 1000 * 2 ** (u.retries - 1)));
+    if (result.resync) {
+      u.offset = result.offset;
+      u.startOffset = result.offset;
+      u.started = Date.now();
+      if (!u.paused) uploadNext();
+      else document.getElementById('upload-status').textContent = `Paused at ${u.file.size ? Math.round(u.offset / u.file.size * 100) : 0}%`;
       return;
     }
-    document.getElementById('upload-status').textContent = 'Upload error: ' + error.message;
-    if (upload) { upload.state = 'paused'; renderTransfers(); }
+    u.offset = result.offset;
+    u.retries = 0;
+    if (result.name) u.savedAs = result.name;
+    updateUploadStatus(u, u.offset, true);
+    if (result.complete) {
+      u.state = 'completed';
+      u.progress = 100;
+      document.getElementById('upload-status').textContent = u.savedAs && u.savedAs !== u.file.name
+        ? `${u.file.name} uploaded as “${u.savedAs}”`
+        : `${u.file.name} complete`;
+      renderTransfers();
+      beginNextUpload();
+    } else {
+      renderTransfers();
+      uploadNext();
+    }
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    if (!error.permanent && !u.paused && !u.cancelled && (u.retries = (u.retries || 0) + 1) <= 12) {
+      const waitMs = Math.min(15000, 1000 * Math.pow(1.5, u.retries - 1));
+      document.getElementById('upload-status').textContent = `Connection hiccup — resuming automatically (${u.retries}/12)…`;
+      setTimeout(() => { if (upload === u && !u.paused && !u.cancelled) uploadNext(); }, waitMs);
+      return;
+    }
+    u.error = error.message;
+    if (error.permanent) {
+      u.state = 'error';
+      document.getElementById('upload-status').textContent = 'Upload skipped: ' + error.message;
+      renderTransfers();
+      beginNextUpload();
+      return;
+    }
+    u.state = 'paused';
+    offlinePaused = true;
+    document.getElementById('upload-status').textContent = 'Connection lost — will auto-resume when back online (or press Resume).';
+    renderTransfers();
     document.getElementById('pause-upload').disabled = true;
     document.getElementById('resume-upload').disabled = false;
   }
 }
+
 function sendChunk(u, qs, chunk) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(); u.xhr = xhr;
     xhr.open('PUT', transferBase + '/upload_chunk?' + qs.toString(), true);
+    xhr.timeout = 45000;
     xhr.upload.onprogress = event => {
       if (!event.lengthComputable) return;
       const transferred = u.offset + event.loaded;
       const now = Date.now();
-      if (now - u.lastUiUpdate >= 300 || transferred >= u.file.size) { u.lastUiUpdate = now; updateUploadStatus(u, transferred, false); }
+      if (now - u.lastUiUpdate >= 250 || transferred >= u.file.size) { u.lastUiUpdate = now; updateUploadStatus(u, transferred, false); }
     };
     xhr.onload = () => {
-      let result; try { result = JSON.parse(xhr.responseText); } catch (_) { reject(new Error(`The server returned an unexpected response (${xhr.status}). Try again or restart sharing.`)); return; }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(result); else if (result.resync) resolve(result); else { const failure = new Error(result.error || `Upload failed (${xhr.status})`); failure.permanent = (xhr.status >= 400 && xhr.status < 500) || xhr.status === 507; reject(failure); }
+      let result;
+      try { result = JSON.parse(xhr.responseText); }
+      catch (_) {
+        const err = new Error(`Unexpected server response (${xhr.status}). Retrying…`);
+        err.permanent = false;
+        reject(err);
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(result);
+      else if (result.resync) resolve(result);
+      else {
+        const failure = new Error(result.error || `Upload failed (${xhr.status})`);
+        failure.permanent = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429) || xhr.status === 507;
+        reject(failure);
+      }
     };
-    xhr.onerror = () => reject(new Error('The connection was interrupted. You can press Resume to try again.'));
+    xhr.onerror = () => reject(new Error('Connection interrupted'));
+    xhr.ontimeout = () => reject(new Error('Chunk timed out'));
     xhr.onabort = () => reject(new DOMException('Upload paused or cancelled', 'AbortError'));
     xhr.send(chunk);
   });
 }
-function updateUploadStatus(u, transferred, finalUpdate) {
-  const seconds = Math.max((Date.now()-u.started)/1000, .1), speed = Math.max(0, transferred-(u.startOffset||0))/seconds, remaining = speed ? Math.max(0, Math.round((u.file.size-transferred)/speed)) : 0, percent = Math.min(100, Math.round(transferred/u.file.size*100));
+
+function updateUploadStatus(u, transferred) {
+  const total = Math.max(u.file.size, 1);
+  const seconds = Math.max((Date.now() - u.started) / 1000, 0.1);
+  const speed = Math.max(0, transferred - (u.startOffset || 0)) / seconds;
+  const remaining = speed ? Math.max(0, Math.round((u.file.size - transferred) / speed)) : 0;
+  const percent = u.file.size === 0 ? 100 : Math.min(100, Math.round(transferred / total * 100));
   document.getElementById('upload-progress').value = percent;
-  if (transferred <= 0) document.getElementById('upload-status').textContent = `0% · 0 B of ${formatBytes(u.file.size)} · measuring speed…`;
-  else document.getElementById('upload-status').textContent = `${percent}% · ${formatBytes(transferred)} of ${formatBytes(u.file.size)} · ${formatBytes(speed)}/s · about ${remaining}s left`;
+  document.getElementById('upload-status').textContent = u.file.size === 0
+    ? `Uploading ${u.file.name} (empty file)…`
+    : `${percent}% · ${formatBytes(transferred)} of ${formatBytes(u.file.size)} · ${formatBytes(speed)}/s · ~${remaining}s left`;
   u.progress = percent; u.speed = speed; u.remaining = remaining; renderTransfers();
 }
+
 function renderTransfers() {
   const summary = document.getElementById('transfer-summary'), list = document.getElementById('transfer-list'); if (!summary || !list) return;
-  const total = transferJobs.length, done = transferJobs.filter(j => j.state === 'completed').length, active = transferJobs.find(j => j.state === 'uploading');
-  const combined = transferJobs.reduce((sum, j) => sum + (j.progress ? j.size*j.progress/100 : j.state === 'completed' ? j.size : 0), 0), bytes = transferJobs.reduce((sum,j)=>sum+j.size,0);
+  const total = transferJobs.length, done = transferJobs.filter(j => j.state === 'completed').length;
+  const combined = transferJobs.reduce((sum, j) => sum + (j.state === 'completed' ? j.size : j.size * (j.progress || 0) / 100), 0);
+  const bytes = transferJobs.reduce((sum, j) => sum + j.size, 0);
   summary.textContent = total ? `Transfers: ${done}/${total} complete · ${formatBytes(combined)} of ${formatBytes(bytes)}` : 'Transfers: idle';
-  list.innerHTML = transferJobs.map(j => `<div class=transfer-row><strong>${escapeHtml(j.name)}</strong><span>${j.state}${j.progress != null ? ` · ${j.progress}%` : ''}${j.speed ? ` · ${formatBytes(j.speed)}/s` : ''}</span></div>`).join('') || 'Nothing is transferring.';
+  list.innerHTML = transferJobs.map(j => {
+    const label = j.error ? `error: ${escapeHtml(j.error)}` : `${j.state}${j.progress != null ? ` · ${j.progress}%` : ''}${j.speed && j.state === 'uploading' ? ` · ${formatBytes(j.speed)}/s` : ''}`;
+    return `<div class=transfer-row><strong>${escapeHtml(j.name)}</strong><span class='badge badge-${j.state}'>${label}</span></div>`;
+  }).join('') || 'Nothing is transferring.';
 }
+
 function escapeHtml(value) { return String(value).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])); }
-function pauseUpload() { if (!upload) return; upload.paused = true; upload.state = 'paused'; if (upload.xhr) upload.xhr.abort(); document.getElementById('upload-status').textContent = `Paused at ${Math.round(upload.offset/upload.file.size*100)}%`; document.getElementById('pause-upload').disabled = true; document.getElementById('resume-upload').disabled = false; renderTransfers(); }
-function resumeUpload() { if (!upload) return; upload.paused = false; upload.state = 'uploading'; upload.started = Date.now(); upload.startOffset = upload.offset; document.getElementById('pause-upload').disabled = false; document.getElementById('resume-upload').disabled = true; renderTransfers(); uploadNext(); }
-async function cancelUpload() { if (!upload) return; upload.cancelled = true; upload.state = 'cancelled'; if (upload.xhr) upload.xhr.abort(); await fetch(transferBase + '/cancel_upload?upload_id=' + encodeURIComponent(upload.id), {method:'POST'}); document.getElementById('upload-status').textContent = 'Upload cancelled. Choose another file or press Upload again.'; document.getElementById('upload-progress').value = 0; document.getElementById('upload-buttons').hidden = true; document.getElementById('upload-file').disabled = false; document.getElementById('start-upload').disabled = false; upload = null; renderTransfers(); }
-function formatBytes(n) { if (!n) return '0 B'; const units=['B','KB','MB','GB']; let i=0; while(n>=1024 && i<units.length-1){n/=1024;i++;} return n.toFixed(i?1:0)+' '+units[i]; }
-setInterval(() => fetch('/heartbeat', {credentials:'same-origin', cache:'no-store'}).catch(() => {}), 30000);
+function pauseUpload() {
+  if (!upload) return;
+  offlinePaused = false;
+  upload.paused = true; upload.state = 'paused';
+  if (upload.xhr) upload.xhr.abort();
+  document.getElementById('upload-status').textContent = `Paused at ${upload.file.size ? Math.round(upload.offset / upload.file.size * 100) : 0}%`;
+  document.getElementById('pause-upload').disabled = true;
+  document.getElementById('resume-upload').disabled = false;
+  renderTransfers();
+}
+function resumeUpload() {
+  if (!upload) return;
+  offlinePaused = false;
+  upload.paused = false; upload.state = 'uploading'; upload.retries = 0;
+  upload.started = Date.now(); upload.startOffset = upload.offset;
+  document.getElementById('pause-upload').disabled = false;
+  document.getElementById('resume-upload').disabled = true;
+  renderTransfers();
+  uploadNext();
+}
+async function cancelUpload() {
+  if (!upload) return;
+  const active = upload;
+  active.cancelled = true; active.state = 'cancelled';
+  if (active.xhr) active.xhr.abort();
+  try { await fetch(transferBase + '/cancel_upload?upload_id=' + encodeURIComponent(active.id), {method: 'POST', credentials: 'same-origin'}); } catch (_) {}
+  for (const job of uploadQueue) { if (job.state === 'queued' || job.state === 'paused') job.state = 'cancelled'; }
+  document.getElementById('upload-status').textContent = 'Upload cancelled.';
+  document.getElementById('upload-progress').value = 0;
+  document.getElementById('upload-progress').hidden = true;
+  document.getElementById('upload-buttons').hidden = true;
+  document.getElementById('upload-file').disabled = false;
+  document.getElementById('start-upload').disabled = false;
+  if (fileInput) fileInput.value = '';
+  upload = null;
+  renderTransfers();
+}
+function formatBytes(n) { if (!n) return '0 B'; const units = ['B', 'KB', 'MB', 'GB']; let i = 0; while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + units[i]; }
+
+async function refreshListing() {
+  try {
+    const resp = await fetch(location.href, {credentials: 'same-origin', cache: 'no-store'});
+    if (!resp.ok) return;
+    const doc = new DOMParser().parseFromString(await resp.text(), 'text/html');
+    const nextBody = doc.getElementById('file-tbody');
+    const curBody = document.getElementById('file-tbody');
+    if (nextBody && curBody) curBody.innerHTML = nextBody.innerHTML;
+    const nextBar = doc.querySelector('.folder-bar .muted');
+    const curBar = document.querySelector('.folder-bar .muted');
+    if (nextBar && curBar) curBar.textContent = nextBar.textContent;
+  } catch (_) {}
+}
+
+// Auto-submit sort selectors
+document.querySelectorAll('[data-autosubmit]').forEach(el => el.addEventListener('change', () => el.form && el.form.submit()));
+
+// Delegated burger dropdown menus, rename modal, preview modal, and delete confirmation
+function closeAllMenus() {
+  document.querySelectorAll('.dropdown').forEach(d => { d.hidden = true; });
+  document.querySelectorAll('[data-action="toggle-menu"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+}
+document.addEventListener('click', e => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) {
+    if (!e.target.closest('.row-menu')) closeAllMenus();
+    return;
+  }
+  const action = btn.dataset.action;
+  if (action === 'toggle-menu') {
+    const menu = btn.parentElement.querySelector('.dropdown');
+    const wasHidden = menu.hidden;
+    closeAllMenus();
+    menu.hidden = !wasHidden;
+    btn.setAttribute('aria-expanded', String(wasHidden));
+    if (wasHidden) {
+      menu.classList.remove('open-up');
+      const rect = menu.getBoundingClientRect();
+      if (rect.bottom > window.innerHeight - 12 && btn.getBoundingClientRect().top > rect.height + 16) {
+        menu.classList.add('open-up');
+      }
+    }
+    return;
+  }
+  if (action === 'open-rename') {
+    closeAllMenus();
+    const modal = document.getElementById('rename-modal');
+    document.getElementById('rename-path').value = btn.dataset.path || '';
+    const inp = document.getElementById('rename-input');
+    inp.value = btn.dataset.name || '';
+    modal.hidden = false;
+    inp.focus(); inp.select();
+    return;
+  }
+  if (action === 'copy-link') {
+    closeAllMenus();
+    const full = new URL(btn.dataset.url, location.origin).href;
+    navigator.clipboard?.writeText(full).then(() => {
+      document.getElementById('upload-status').textContent = 'Download link copied to clipboard.';
+    }).catch(() => {});
+    return;
+  }
+  if (action === 'preview') {
+    closeAllMenus();
+    openPreview(btn.dataset.url, btn.dataset.kind, btn.dataset.name, btn.dataset.download);
+  }
+});
+document.addEventListener('submit', e => {
+  const form = e.target.closest('form[data-confirm]');
+  if (form && !confirm(form.dataset.confirm)) e.preventDefault();
+});
+document.getElementById('rename-cancel')?.addEventListener('click', () => { document.getElementById('rename-modal').hidden = true; });
+document.getElementById('rename-modal')?.addEventListener('click', e => { if (e.target.id === 'rename-modal') e.target.hidden = true; });
+
+async function openPreview(url, kind, name, downloadUrl) {
+  const modal = document.getElementById('preview-modal');
+  const body = document.getElementById('preview-body');
+  document.getElementById('preview-title').textContent = name || 'Preview';
+  document.getElementById('preview-download').href = downloadUrl || url;
+  body.innerHTML = '<div class=muted>Loading preview…</div>';
+  modal.hidden = false;
+  if (kind === 'image') {
+    body.innerHTML = '';
+    const img = document.createElement('img'); img.src = url; img.alt = name || '';
+    body.appendChild(img);
+  } else if (kind === 'audio') {
+    body.innerHTML = '';
+    const au = document.createElement('audio'); au.src = url; au.controls = true; au.autoplay = true;
+    body.appendChild(au);
+  } else if (kind === 'video') {
+    body.innerHTML = '';
+    const vid = document.createElement('video'); vid.src = url; vid.controls = true;
+    body.appendChild(vid);
+  } else if (kind === 'text') {
+    try {
+      const resp = await fetch(url, {credentials: 'same-origin'});
+      const txt = await resp.text();
+      body.innerHTML = '';
+      const pre = document.createElement('pre'); pre.textContent = txt;
+      body.appendChild(pre);
+    } catch (_) {
+      body.innerHTML = '<div class=error>Could not load preview.</div>';
+    }
+  }
+}
+document.getElementById('preview-close')?.addEventListener('click', () => {
+  document.getElementById('preview-modal').hidden = true;
+  document.getElementById('preview-body').innerHTML = '';
+});
+document.getElementById('preview-modal')?.addEventListener('click', e => {
+  if (e.target.id === 'preview-modal') {
+    e.target.hidden = true;
+    document.getElementById('preview-body').innerHTML = '';
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    closeAllMenus();
+    document.getElementById('rename-modal').hidden = true;
+    const pm = document.getElementById('preview-modal');
+    if (pm && !pm.hidden) { pm.hidden = true; document.getElementById('preview-body').innerHTML = ''; }
+  }
+});
+
+setInterval(() => {
+  fetch('/heartbeat', {credentials: 'same-origin', cache: 'no-store'}).then(r => {
+    if (r.ok && offlinePaused && upload && upload.state === 'paused') resumeUpload();
+  }).catch(() => {});
+}, 15000);
+window.addEventListener('online', () => {
+  if (offlinePaused && upload && upload.state === 'paused') resumeUpload();
+});
 </script>"""
 
-CSS = """body{font:16px system-ui,-apple-system,Segoe UI,sans-serif;background:#f4f7fb;color:#172033;margin:0;padding:24px}main{max-width:1000px;margin:auto}.card{max-width:420px;margin:8vh auto;background:white;padding:32px;border-radius:16px;box-shadow:0 8px 30px #18345d18}header{display:flex;justify-content:space-between;align-items:start;gap:20px}h1{margin:0 0 6px;color:#183b69}h2{margin-top:24px}label{display:block;font-weight:600;margin:20px 0}input{font:inherit;padding:10px;border:1px solid #c8d2e0;border-radius:8px;box-sizing:border-box}label input{display:block;width:100%;margin-top:8px}button,.button{display:inline-block;background:#1769d1;color:#fff;border:0;border-radius:8px;padding:10px 14px;text-decoration:none;cursor:pointer;font:inherit}button:hover,.button:hover{background:#0d55ad}button:disabled{opacity:.5;cursor:not-allowed}.danger{background:#b42318;padding:7px 10px;font-size:14px}.inline{display:inline}.actions{display:flex;gap:12px;flex-wrap:wrap;background:#eaf2fc;padding:16px;border-radius:12px}.actions form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.upload-box{flex:1 1 360px}.upload-box label{margin:0 0 8px}.upload-buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}[hidden]{display:none!important}progress{display:block;width:100%;height:16px;margin-top:10px}.transfer-manager{background:white;border-radius:10px;margin-top:14px;padding:10px 14px;box-shadow:0 2px 8px #18345d12}.transfer-manager summary{cursor:pointer;font-weight:700;color:#183b69}.transfer-row{display:flex;justify-content:space-between;gap:12px;align-items:center;border-top:1px solid #e6ebf2;padding:9px 0}.transfer-row span{color:#65758b;font-size:14px;text-align:right}table{width:100%;border-collapse:collapse;background:white;margin-top:18px;border-radius:12px;overflow:hidden}th,td{text-align:left;padding:13px;border-bottom:1px solid #e6ebf2}th{background:#edf3fa}.muted{color:#65758b;font-size:14px}footer{color:#65758b;font-size:12px;margin-top:20px}.notice,.connection-note{background:#e7f6ec;color:#176b38;padding:12px;border-radius:8px}.connection-note{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}.connection-note span{color:#365b47}.connection-note a{margin-left:auto;color:#135db5;font-weight:600}.connection-note.internet{background:#eaf2fc;color:#164c85}.connection-note.internet span{color:#365879}.error{background:#fff0f0;color:#a11;padding:10px}@media(max-width:650px){body{padding:12px}header{display:block}header>a{display:inline-block;margin-top:8px}.actions{display:block;padding:12px}.actions form{margin-top:14px}.actions form:first-child{margin-top:0}.connection-note{align-items:flex-start;flex-direction:column}.connection-note a{margin-left:0}.transfer-row{display:block}.transfer-row span{display:block;text-align:left;margin-top:4px}table,thead,tbody,th,td,tr{display:block}table{background:transparent}tr{background:#fff;border-radius:10px;margin:10px 0;padding:10px;box-shadow:0 2px 8px #18345d12}th{display:none}td{border:0;padding:6px 4px}td:last-child{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.inline{display:flex;gap:6px;flex-wrap:wrap}.inline input{min-width:120px;width:42%}.card{padding:22px;margin:3vh auto}}"""
+CSS = """:root{--bg:#f3f6fb;--surface:#ffffff;--surface-alt:#eef3fa;--border:#dce4f0;--text:#172033;--muted:#5c6c82;--accent:#1769d1;--accent-hover:#0f56b3;--accent-soft:#eaf2fc;--danger:#b42318;--danger-soft:#fef1f0;--ok-bg:#e7f6ec;--ok-fg:#146434;--shadow:0 8px 28px rgba(24,52,93,.08)}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1724;--surface:#182235;--surface-alt:#212e45;--border:#2d3d5a;--text:#e8eef8;--muted:#9aa9c1;--accent:#4c96ff;--accent-hover:#3582f0;--accent-soft:#1b2d4a;--danger:#f0544c;--danger-soft:#381a1c;--ok-bg:#143322;--ok-fg:#6ee09c;--shadow:0 10px 32px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}body{font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:clamp(12px,3vw,28px)}
+main{max-width:1060px;margin:auto}.card{max-width:440px;margin:8vh auto;background:var(--surface);padding:clamp(20px,4vw,34px);border-radius:18px;border:1px solid var(--border);box-shadow:var(--shadow)}
+.brand-row{display:flex;align-items:center;gap:12px}.topbar{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+.top-actions{display:flex;gap:8px;align-items:center}h1{margin:0;font-size:1.35rem;color:var(--text)}h2{margin:0;font-size:1.2rem}h3{margin:0 0 12px}
+.header-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:2px}
+.version-pill,.user-pill{display:inline-flex;align-items:center;gap:4px;font-size:.78rem;padding:2px 9px;border-radius:999px;background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
+.lead{margin:16px 0}label{display:block;font-weight:600;margin:16px 0}
+input,select{font:inherit;padding:9px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--text);min-height:40px}
+label input{display:block;width:100%;margin-top:8px}.pw-wrap{display:flex;gap:8px;align-items:center;margin-top:8px}.pw-wrap input{margin-top:0;flex:1}
+button,.button,.btn-primary,.btn-soft,.btn-ghost{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:10px;padding:9px 14px;min-height:40px;text-decoration:none;cursor:pointer;font:inherit;font-weight:600;border:1px solid transparent;transition:background .15s,border-color .15s}
+button,.btn-primary,.button{background:var(--accent);color:#fff}button:hover,.btn-primary:hover,.button:hover{background:var(--accent-hover)}
+.btn-soft{background:var(--accent-soft);color:var(--accent);border-color:var(--border)}.btn-soft:hover{filter:brightness(.96)}
+.btn-ghost{background:transparent;color:var(--text);border-color:var(--border)}.btn-ghost:hover{background:var(--surface-alt)}
+button:disabled{opacity:.5;cursor:not-allowed}.danger{background:var(--danger);color:#fff}.danger:hover{filter:brightness(.92)}
+.breadcrumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0;font-size:.92rem}.crumb{color:var(--accent);text-decoration:none;padding:3px 6px;border-radius:6px}.crumb:hover{background:var(--surface-alt)}.crumb.current{color:var(--text);font-weight:600}.crumb-sep{color:var(--muted)}
+.folder-bar{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin:8px 0 14px}
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.search-form,.sort-form,.mkdir-form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.search-form{flex:1 1 260px}.search-form input[name=q]{flex:1;min-width:140px}
+.upload-zone{background:var(--surface);border:2px dashed var(--border);border-radius:14px;padding:16px;transition:border-color .15s,background .15s}
+.upload-zone.dragover{border-color:var(--accent);background:var(--accent-soft)}
+.upload-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.upload-pick{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.upload-pick label{margin:0}
+.upload-buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}[hidden]{display:none!important}
+progress{display:block;width:100%;height:12px;margin-top:10px;accent-color:var(--accent)}
+.transfer-manager{background:var(--surface);border:1px solid var(--border);border-radius:12px;margin-top:12px;padding:10px 14px}
+.transfer-manager summary{cursor:pointer;font-weight:600}.transfer-row{display:flex;justify-content:space-between;gap:12px;align-items:center;border-top:1px solid var(--border);padding:8px 0}
+.badge{font-size:.82rem;padding:2px 8px;border-radius:999px;background:var(--surface-alt);color:var(--muted)}.badge-completed{background:var(--ok-bg);color:var(--ok-fg)}.badge-error{background:var(--danger-soft);color:var(--danger)}
+.table-wrap{margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);overflow:visible}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}
+th{background:var(--surface-alt);font-size:.85rem;text-transform:uppercase;letter-spacing:.03em;color:var(--muted)}
+tr:last-child td{border-bottom:0}.col-actions{width:64px;text-align:right}.col-size{white-space:nowrap;width:110px}.col-date{white-space:nowrap;width:155px;color:var(--muted);font-size:.9rem}
+.name-wrap{display:flex;align-items:center;gap:10px;min-width:0}.ficon{font-size:1.25rem;flex:0 0 auto}.item-link{color:var(--text);text-decoration:none;font-weight:600;word-break:break-word}.item-link:hover{color:var(--accent);text-decoration:underline}
+.mobile-meta{display:none;font-size:.82rem;color:var(--muted);margin-top:2px}.empty-row{text-align:center;color:var(--muted);padding:28px}
+.row-menu{position:relative;display:inline-block}.burger-btn{background:var(--surface-alt);color:var(--text);border:1px solid var(--border);width:38px;height:38px;min-height:38px;padding:0;border-radius:10px;font-size:1.05rem}.burger-btn:hover{background:var(--accent-soft);color:var(--accent)}
+.dropdown{position:absolute;right:0;top:calc(100% + 4px);min-width:175px;background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.18);padding:6px;z-index:40;display:flex;flex-direction:column;gap:2px}.dropdown.open-up{top:auto;bottom:calc(100% + 4px)}
+.menu-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;justify-content:flex-start;background:transparent;color:var(--text);border:0;padding:8px 10px;min-height:36px;border-radius:8px;font-size:.92rem;font-weight:500;text-decoration:none}.menu-item:hover{background:var(--surface-alt);color:var(--text)}.menu-danger{color:var(--danger)}.menu-danger:hover{background:var(--danger-soft);color:var(--danger)}.menu-form{margin:0}
+.muted{color:var(--muted);font-size:.88rem}footer{color:var(--muted);font-size:.8rem;margin-top:18px;text-align:center}
+.notice,.connection-note{background:var(--ok-bg);color:var(--ok-fg);padding:12px 14px;border-radius:12px;margin:10px 0}.connection-note{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.connection-note.internet{background:var(--accent-soft);color:var(--text)}.error{background:var(--danger-soft);color:var(--danger);padding:10px 12px;border-radius:10px;margin:10px 0}
+.modal{position:fixed;inset:0;background:rgba(10,16,28,.58);display:flex;align-items:center;justify-content:center;padding:16px;z-index:100}
+.modal-card{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.preview-card{max-width:860px;max-height:88vh;display:flex;flex-direction:column}.preview-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}.preview-actions{display:flex;gap:8px}
+.preview-body{overflow:auto;max-height:70vh;text-align:center}.preview-body img,.preview-body video{max-width:100%;max-height:66vh;border-radius:8px}.preview-body pre{text-align:left;background:var(--surface-alt);padding:14px;border-radius:10px;overflow:auto;font-size:.86rem;white-space:pre-wrap;word-break:break-word}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+@media(max-width:720px){.col-size,.col-date,thead{display:none}.mobile-meta{display:block}td{padding:11px 12px}.toolbar{flex-direction:column;align-items:stretch}.search-form,.sort-form,.mkdir-form{flex:none;width:100%}.mkdir-form input{flex:1}.sort-form select{flex:1}.upload-head{flex-direction:column;align-items:stretch}.transfer-row{flex-direction:column;align-items:flex-start}}"""
 
 
 class App:
     def __init__(self, window: tk.Tk):
         self.window = window
         self.ui_queue: queue.Queue = queue.Queue()
-        self.window.after(100, self._pump_ui)
+        self._pump_job = self.window.after(100, self._pump_ui)
         self.window.title(APP_TITLE)
-        self.window.geometry("720x680")
-        self.window.minsize(600, 600)
+        self.window.resizable(True, True)
+        self._style, self._text_fg, self._text_bg = self._configure_theme()
+        self._apply_window_bounds(760, 720, 480, 460)
         self.server: ReusableServer | None = None
         self.thread: threading.Thread | None = None
         self.tunnel_process: subprocess.Popen | None = None
         self.tunnel_generation = 0
         self.tunnel_retry_count = 0
+        self.tunnel_logs: list[str] = []
         self.server_port = 0
         self.cloudflared_path = None
         self.bind_host = "127.0.0.1"
@@ -1422,16 +2665,22 @@ class App:
         self.device_poll_job = None
         self.pending_release = None
         self.update_banner = None
+        self.main_container = None
+        self._wrap_labels: list[tuple[ttk.Label, int]] = []
         self.folder: Path | None = None
         self.password = ""
         self.password_var = tk.StringVar()
-        self.public_var = tk.BooleanVar(value=True)
-        self.lan_var = tk.BooleanVar(value=False)
+        self.password_hint_var = tk.StringVar(value=f"0/{MIN_PASSWORD_LENGTH}+ characters required")
+        has_cf = bool(find_cloudflared())
+        self.public_var = tk.BooleanVar(value=has_cf)
+        self.lan_var = tk.BooleanVar(value=not has_cf)
+        self.mode_var = tk.StringVar(value="internet" if has_cf else "offline")
         self.qr_password_var = tk.BooleanVar(value=False)
         self.url_var = tk.StringVar(value="Server is stopped")
         self.local_url_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Choose a folder to begin.")
         self.public_url = ""
+        self.lan_url = ""
         self.setup_frame = None
         self.command_notice_shown = False
         self.command_path = str(Path(__file__).resolve())
@@ -1441,11 +2690,65 @@ class App:
             except OSError:
                 pass
         self.previous_version = record_and_get_previous_version()
-        if not SETUP_MARKER.exists() or not (CLOUDFLARED_DIR / ("cloudflared.exe" if os.name == "nt" else "cloudflared")).exists():
+        self.password_var.trace_add("write", lambda *_: self._on_password_edit())
+        if not SETUP_MARKER.exists() and not has_cf:
             self._build_setup()
         else:
+            if not SETUP_MARKER.exists() and has_cf:
+                try:
+                    CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+                    SETUP_MARKER.write_text("Folder Share setup complete\n", encoding="utf-8")
+                except OSError:
+                    pass
             self._build_main()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _configure_theme(self) -> tuple[ttk.Style, str, str]:
+        style = ttk.Style(self.window)
+        system = platform.system().lower()
+        if system == "linux" and "clam" in style.theme_names():
+            style.theme_use("clam")
+        if system == "linux":
+            style.configure(".", padding=2)
+            style.configure("TButton", padding=(10, 6))
+            style.configure("TLabelframe", padding=10)
+        try:
+            style.configure("Accent.TButton", padding=(12, 7))
+            if style.theme_use() == "clam":
+                style.configure("Accent.TButton", background="#1769d1", foreground="#ffffff")
+                style.map("Accent.TButton", background=[("active", "#0f56b3"), ("disabled", "#9cb6db")])
+        except tk.TclError:
+            pass
+        fg = style.lookup("TLabel", "foreground") or "#172033"
+        bg = style.lookup("TFrame", "background") or "#ffffff"
+        return style, str(fg), str(bg)
+
+    def _apply_window_bounds(self, desired_w: int, desired_h: int, min_w: int, min_h: int) -> None:
+        try:
+            sw = max(self.window.winfo_screenwidth(), 640)
+            sh = max(self.window.winfo_screenheight(), 480)
+        except tk.TclError:
+            sw, sh = 1280, 800
+        w = min(desired_w, sw - 48)
+        h = min(desired_h, sh - 80)
+        mw = min(min_w, sw - 60)
+        mh = min(min_h, sh - 90)
+        self.window.minsize(max(360, mw), max(360, mh))
+        self.window.geometry(f"{w}x{h}")
+
+    def _register_wrap(self, label: ttk.Label, margin: int = 80) -> ttk.Label:
+        self._wrap_labels.append((label, margin))
+        return label
+
+    def _update_wraplengths(self, width: int) -> None:
+        if width < 200:
+            return
+        for label, margin in list(self._wrap_labels):
+            try:
+                if label.winfo_exists():
+                    label.configure(wraplength=max(240, width - margin))
+            except tk.TclError:
+                pass
 
     def ui(self, function, *args):
         """Run function(*args) on the Tk thread (safe to call from worker threads)."""
@@ -1462,34 +2765,45 @@ class App:
         except queue.Empty:
             pass
         try:
-            self.window.after(100, self._pump_ui)
+            self._pump_job = self.window.after(100, self._pump_ui)
         except tk.TclError:
-            pass  # window was closed
+            self._pump_job = None  # window was closed
 
     def _build_setup(self):
         self.window.title("Welcome · " + APP_TITLE)
-        self.window.geometry("680x520")
-        self.window.minsize(500, 420)
-        self.setup_frame = ttk.Frame(self.window, padding=32)
+        self._apply_window_bounds(680, 520, 460, 400)
+        self.setup_frame = ttk.Frame(self.window, padding=28)
         self.setup_frame.pack(fill="both", expand=True)
-        ttk.Label(self.setup_frame, text="Welcome to Folder Share", font=("TkDefaultFont", 23, "bold")).pack(anchor="w", pady=(12, 5))
-        ttk.Label(self.setup_frame, text="Let’s do a one-time setup before you share anything.", wraplength=600).pack(anchor="w")
-        info = ttk.LabelFrame(self.setup_frame, text="What will happen", padding=16)
-        info.pack(fill="x", pady=(28, 18))
-        ttk.Label(info, text="1. Download the secure internet connection component\n2. Check that it is ready\n3. Open the simple sharing screen\n\nNothing is shared during setup, and your files are not uploaded anywhere.", justify="left", wraplength=560).pack(anchor="w")
+        ttk.Label(self.setup_frame, text="Welcome to Folder Share", font=("TkDefaultFont", 21, "bold")).pack(anchor="w", pady=(8, 4))
+        ttk.Label(self.setup_frame, text="Let’s do a quick one-time setup before you share anything.", wraplength=580).pack(anchor="w")
+        info = ttk.LabelFrame(self.setup_frame, text="Choose how you want to start", padding=16)
+        info.pack(fill="x", pady=(22, 16))
+        ttk.Label(info, text="• Online + Offline: downloads the secure Cloudflare tunnel component once so you can share over the internet OR same Wi-Fi.\n• Offline only: skips the download and opens immediately for same-Wi-Fi, router, or mobile hotspot sharing with zero internet.", justify="left", wraplength=540).pack(anchor="w")
         self.setup_status = tk.StringVar(value="Ready to begin")
         self.setup_percent = tk.StringVar(value="0%")
-        ttk.Label(self.setup_frame, textvariable=self.setup_status, wraplength=600).pack(anchor="w", pady=(10, 6))
+        ttk.Label(self.setup_frame, textvariable=self.setup_status, wraplength=580).pack(anchor="w", pady=(8, 6))
         progress_row = ttk.Frame(self.setup_frame)
         progress_row.pack(fill="x")
         self.setup_progress = ttk.Progressbar(progress_row, mode="determinate", maximum=100)
         self.setup_progress.pack(side="left", fill="x", expand=True)
         ttk.Label(progress_row, textvariable=self.setup_percent, width=6, anchor="e").pack(side="left", padx=(10, 0))
-        self.setup_button = ttk.Button(self.setup_frame, text="Begin one-time setup", command=self.begin_setup)
-        self.setup_button.pack(anchor="w", pady=(28, 0))
-        ttk.Label(self.setup_frame, text="You will see what is happening, the download speed, and an estimate of the time remaining.", foreground="#65758b", wraplength=600).pack(anchor="w", pady=(18, 0))
+        btn_row = ttk.Frame(self.setup_frame)
+        btn_row.pack(anchor="w", pady=(22, 0))
+        self.setup_button = ttk.Button(btn_row, text="Set up internet & offline sharing", style="Accent.TButton", command=self.begin_setup)
+        self.setup_button.pack(side="left")
+        ttk.Button(btn_row, text="Use offline (same Wi-Fi / hotspot only)", command=self.skip_setup).pack(side="left", padx=(10, 0))
+        ttk.Label(self.setup_frame, text="You can switch between offline and internet sharing anytime later.", foreground="#65758b", wraplength=580).pack(anchor="w", pady=(16, 0))
         if should_show_command_notice(self.command_path):
             self.window.after(350, self._show_command_notice)
+        self.window.after(1500, confirm_update_started)
+
+    def skip_setup(self):
+        CLOUDFLARED_DIR.mkdir(parents=True, exist_ok=True)
+        SETUP_MARKER.write_text("Folder Share setup skipped (LAN mode)\n", encoding="utf-8")
+        self.mode_var.set("offline")
+        self.public_var.set(False)
+        self.lan_var.set(True)
+        self._show_main()
 
     def begin_setup(self):
         self.setup_button.config(state="disabled")
@@ -1516,12 +2830,14 @@ class App:
         self.setup_progress["value"] = 100
         self.setup_percent.set("100%")
         self.setup_status.set("Setup complete. Opening Folder Share…")
-        self.window.after(600, self._show_main)
+        self.mode_var.set("internet")
+        self.public_var.set(True)
+        self.window.after(450, self._show_main)
 
     def _setup_error(self, details: str):
         self.setup_button.config(state="normal")
         self.setup_status.set("Setup could not finish. Nothing is being shared.")
-        messagebox.showerror("Setup needs attention", "I could not finish the one-time setup.\n\nCheck your internet connection and press Begin one-time setup to try again.\n\nDetails: " + details)
+        messagebox.showerror("Setup needs attention", "I could not finish the one-time setup.\n\nCheck your internet connection and press Begin one-time setup to try again, or choose 'Skip for now (same Wi-Fi only)'.\n\nDetails: " + details)
 
     def _show_main(self):
         if self.setup_frame:
@@ -1530,58 +2846,125 @@ class App:
         self._build_main()
 
     def _build_main(self):
-        outer = ttk.Frame(self.window, padding=28)
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text=APP_TITLE, font=("TkDefaultFont", 21, "bold")).pack(anchor="w")
-        ttk.Label(outer, text=f"Share one folder safely over the internet · version {APP_VERSION}", wraplength=600).pack(anchor="w", pady=(4, 18))
+        self.window.title(APP_TITLE)
+        self._apply_window_bounds(760, 740, 480, 460)
+        self._wrap_labels.clear()
+
+        container = ttk.Frame(self.window)
+        container.pack(fill="both", expand=True)
+        self.main_container = container
+        canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0)
+        vbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        outer = ttk.Frame(canvas, padding=(24, 20))
+        win_id = canvas.create_window((0, 0), window=outer, anchor="nw")
+
+        def sync_scroll(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            req_h = outer.winfo_reqheight()
+            vis_h = canvas.winfo_height()
+            if req_h > vis_h and vis_h > 10:
+                if not vbar.winfo_ismapped():
+                    vbar.pack(side="right", fill="y")
+            else:
+                if vbar.winfo_ismapped():
+                    vbar.pack_forget()
+
+        def on_canvas_resize(event):
+            canvas.itemconfigure(win_id, width=event.width)
+            self._update_wraplengths(event.width)
+            sync_scroll()
+
+        outer.bind("<Configure>", sync_scroll)
+        canvas.bind("<Configure>", on_canvas_resize)
+
+        def on_wheel(event):
+            if vbar.winfo_ismapped():
+                delta = -1 if getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4 else 1
+                canvas.yview_scroll(delta, "units")
+
+        canvas.bind_all("<MouseWheel>", on_wheel)
+        canvas.bind_all("<Button-4>", on_wheel)
+        canvas.bind_all("<Button-5>", on_wheel)
+
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text=APP_TITLE, font=("TkDefaultFont", 20, "bold")).pack(anchor="w")
+        self._register_wrap(ttk.Label(header, text=f"Share one folder safely over the internet or same Wi-Fi · v{APP_VERSION}")).pack(anchor="w", pady=(2, 0))
+
         self.update_banner = ttk.Frame(outer, padding=10, relief="groove")
-        self.choose_button = ttk.Button(outer, text="Choose folder…", command=self.choose_folder)
-        self.choose_button.pack(anchor="w")
-        self.folder_label = ttk.Label(outer, text="No folder selected", wraplength=540)
-        self.folder_label.pack(anchor="w", pady=(8, 16))
-        password_box = ttk.LabelFrame(outer, text="Choose a password", padding=12)
+
+        folder_row = ttk.Frame(outer)
+        folder_row.pack(fill="x", pady=(0, 12))
+        self.choose_button = ttk.Button(folder_row, text="Choose folder…", command=self.choose_folder)
+        self.choose_button.pack(side="left")
+        self.folder_label = self._register_wrap(ttk.Label(folder_row, text="No folder selected"), 220)
+        self.folder_label.pack(side="left", padx=(12, 0), fill="x", expand=True)
+
+        password_box = ttk.LabelFrame(outer, text="Access password & sharing mode", padding=12)
         password_box.pack(fill="x", pady=(0, 12))
-        ttk.Label(password_box, text=f"Use at least {MIN_PASSWORD_LENGTH} characters. Do not reuse an important password.").pack(anchor="w")
+        self._register_wrap(ttk.Label(password_box, text=f"Use at least {MIN_PASSWORD_LENGTH} characters. You can change the password even while sharing.")).pack(anchor="w")
         password_row = ttk.Frame(password_box)
-        password_row.pack(anchor="w", pady=(7, 0))
-        self.password_entry = ttk.Entry(password_row, textvariable=self.password_var, show="•", width=34)
-        self.password_entry.pack(side="left")
+        password_row.pack(fill="x", pady=(7, 0))
+        self.password_entry = ttk.Entry(password_row, textvariable=self.password_var, show="•", width=30)
+        self.password_entry.pack(side="left", fill="x", expand=True)
+        self.password_entry.bind("<Return>", lambda _e: self.apply_password() if self.share_state else self.start())
         self.show_password_button = ttk.Button(password_row, text="Show", width=6, command=self.toggle_password)
         self.show_password_button.pack(side="left", padx=(6, 0))
         ttk.Button(password_row, text="Generate", command=self.generate_password).pack(side="left", padx=(6, 0))
         ttk.Button(password_row, text="Copy", width=6, command=self.copy_password).pack(side="left", padx=(6, 0))
-        ttk.Checkbutton(password_box, text="Create an encrypted HTTPS internet link (recommended)", variable=self.public_var).pack(anchor="w", pady=(9, 0))
-        ttk.Checkbutton(password_box, text="Also allow direct access on the same Wi-Fi (not encrypted)", variable=self.lan_var).pack(anchor="w", pady=(4, 0))
+        self.apply_pw_button = ttk.Button(password_row, text="Apply password", command=self.apply_password, state="disabled")
+        self.apply_pw_button.pack(side="left", padx=(6, 0))
+        self._register_wrap(ttk.Label(password_box, textvariable=self.password_hint_var, foreground="#5c6c82")).pack(anchor="w", pady=(5, 0))
+        ttk.Radiobutton(password_box, text="Internet link (HTTPS via Cloudflare) — share anywhere", value="internet", variable=self.mode_var, command=self._on_mode_change).pack(anchor="w", pady=(9, 0))
+        self.lan_check = ttk.Checkbutton(password_box, text="Also allow direct same-Wi-Fi access (faster on local network, unencrypted)", variable=self.lan_var)
+        self.lan_check.pack(anchor="w", padx=(22, 0), pady=(2, 0))
+        ttk.Radiobutton(password_box, text="Offline / Same Wi-Fi or Hotspot only — no internet required", value="offline", variable=self.mode_var, command=self._on_mode_change).pack(anchor="w", pady=(5, 0))
+        self._on_mode_change()
+
         start_row = ttk.Frame(outer)
-        start_row.pack(anchor="w", fill="x")
-        self.start_button = ttk.Button(start_row, text="Start secure sharing", command=self.start, state="disabled")
+        start_row.pack(fill="x", pady=(2, 12))
+        self.start_button = ttk.Button(start_row, text="Start secure sharing", style="Accent.TButton", command=self.start, state="disabled")
         self.start_button.pack(side="left")
-        self.devices_button = ttk.Button(outer, text="Connected devices (0)", command=self.show_devices, state="disabled")
-        self.devices_button.pack_forget()
-        self.devices_button.pack(in_=start_row, side="left", padx=(10, 0))
+        self.stop_button = ttk.Button(start_row, text="Stop sharing", command=self.stop, state="disabled")
+        self.stop_button.pack(side="left", padx=(8, 0))
+        self.devices_button = ttk.Button(start_row, text="Connected devices (0)", command=self.show_devices, state="disabled")
+        self.devices_button.pack(side="right")
+
         box = ttk.LabelFrame(outer, text="Share details", padding=14)
-        box.pack(fill="x", pady=(24, 12))
-        ttk.Label(box, textvariable=self.url_var, font=("TkDefaultFont", 12, "bold"), wraplength=580).pack(anchor="w")
-        ttk.Label(box, textvariable=self.local_url_var, wraplength=580).pack(anchor="w", pady=(5, 0))
-        self.password_label = ttk.Label(box, text="Your password will not be displayed here.", wraplength=580)
-        self.password_label.pack(anchor="w", pady=(8, 0))
-        ttk.Checkbutton(box, text="Include the password in the QR code (anyone who scans it gets in)", variable=self.qr_password_var).pack(anchor="w", pady=(4, 0))
+        box.pack(fill="x", pady=(0, 12))
+        self._register_wrap(ttk.Label(box, textvariable=self.url_var, font=("TkDefaultFont", 11, "bold")), 100).pack(anchor="w")
+        self._register_wrap(ttk.Label(box, textvariable=self.local_url_var), 100).pack(anchor="w", pady=(4, 0))
+        self.password_label = self._register_wrap(ttk.Label(box, text="Your password will not be displayed here."), 100)
+        self.password_label.pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(box, text="Include the password in the QR code (anyone who scans it gets in)", variable=self.qr_password_var).pack(anchor="w", pady=(6, 0))
         copy_row = ttk.Frame(box)
-        copy_row.pack(anchor="w", pady=(9, 0))
-        self.qr_button = ttk.Button(copy_row, text="Show QR code for a friend", command=self.show_qr, state="disabled")
+        copy_row.pack(fill="x", pady=(10, 0))
+        self.qr_button = ttk.Button(copy_row, text="Show QR code", command=self.show_qr, state="disabled")
         self.qr_button.pack(side="left")
-        ttk.Button(copy_row, text="Copy link", command=self.copy_link).pack(side="left", padx=(8, 0))
-        ttk.Button(copy_row, text="Copy message for a friend", command=self.copy_message).pack(side="left", padx=(8, 0))
-        self.progress = ttk.Progressbar(outer, mode="indeterminate", length=360)
-        self.progress.pack(anchor="w", pady=(12, 0))
-        ttk.Label(outer, textvariable=self.status_var, wraplength=580).pack(anchor="w")
-        self.stop_button = ttk.Button(outer, text="Stop sharing", command=self.stop, state="disabled")
-        self.stop_button.pack(anchor="e", pady=(18, 0))
+        ttk.Button(copy_row, text="Copy link", command=self.copy_link).pack(side="left", padx=(6, 0))
+        ttk.Button(copy_row, text="Copy message", command=self.copy_message).pack(side="left", padx=(6, 0))
+        self.open_browser_button = ttk.Button(copy_row, text="Open in browser", command=self.open_in_browser, state="disabled")
+        self.open_browser_button.pack(side="left", padx=(6, 0))
+        self.new_link_button = ttk.Button(copy_row, text="New link", command=self.rotate_tunnel, state="disabled")
+        self.new_link_button.pack(side="left", padx=(6, 0))
+
+        self.progress = ttk.Progressbar(outer, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(4, 6))
+        self._register_wrap(ttk.Label(outer, textvariable=self.status_var)).pack(anchor="w")
+
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(14, 0))
         ttk.Button(footer, text="Check for updates", command=self.check_updates_now).pack(side="left")
-        if launcher_installed():
-            ttk.Button(footer, text=f"Remove '{LAUNCH_COMMAND}' command", command=self.remove_launcher).pack(side="left", padx=(8, 0))
+        self.launcher_btn = ttk.Button(
+            footer,
+            text=f"Remove '{LAUNCH_COMMAND}' command" if launcher_installed() else f"Add '{LAUNCH_COMMAND}' command",
+            command=self.toggle_launcher,
+        )
+        self.launcher_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(footer, text="View log", command=self.show_log).pack(side="right")
+
         if should_show_update_notice(self.previous_version):
             self.window.after(350, self._show_version_notice)
         elif should_show_command_notice(self.command_path):
@@ -1590,6 +2973,59 @@ class App:
         self.window.after(1500, confirm_update_started)
         if ROLLBACK_NOTICE_PATH.exists():
             self.window.after(600, self._show_rollback_notice)
+
+    def _on_mode_change(self):
+        offline = self.mode_var.get() == "offline"
+        self.public_var.set(not offline)
+        if offline:
+            self.lan_var.set(True)
+        if hasattr(self, "lan_check"):
+            self.lan_check.config(state="disabled" if offline else "normal")
+
+    def _on_password_edit(self):
+        pw = self.password_var.get()
+        if "\n" in pw or "\r" in pw:
+            self.password_hint_var.set("Password cannot contain line breaks.")
+            if hasattr(self, "apply_pw_button"):
+                self.apply_pw_button.config(state="disabled")
+            return
+        if len(pw) < MIN_PASSWORD_LENGTH:
+            self.password_hint_var.set(f"{len(pw)}/{MIN_PASSWORD_LENGTH}+ characters (need {MIN_PASSWORD_LENGTH - len(pw)} more)")
+            if hasattr(self, "apply_pw_button"):
+                self.apply_pw_button.config(state="disabled")
+            return
+        if self.share_state:
+            if pw != self.password:
+                self.password_hint_var.set(f"✓ {len(pw)} chars — press Apply password to update the live share")
+                if hasattr(self, "apply_pw_button"):
+                    self.apply_pw_button.config(state="normal")
+            else:
+                self.password_hint_var.set(f"✓ Active password ({len(pw)} chars)")
+                if hasattr(self, "apply_pw_button"):
+                    self.apply_pw_button.config(state="disabled")
+        else:
+            self.password_hint_var.set(f"✓ Password ready ({len(pw)} chars)")
+            if hasattr(self, "apply_pw_button"):
+                self.apply_pw_button.config(state="disabled")
+
+    def apply_password(self):
+        if not self.share_state:
+            return
+        new_pw = self.password_var.get()
+        if len(new_pw) < MIN_PASSWORD_LENGTH:
+            messagebox.showerror("Password too short", f"Please choose a password with at least {MIN_PASSWORD_LENGTH} characters.")
+            return
+        if "\n" in new_pw or "\r" in new_pw:
+            messagebox.showerror("Invalid password", "The password cannot contain line breaks.")
+            return
+        if new_pw == self.password:
+            return
+        revoked = self.share_state.update_password(new_pw)
+        self.password = new_pw
+        self._on_password_edit()
+        self.refresh_devices()
+        note = f" ({revoked} connected device{'s' if revoked != 1 else ''} signed out)" if revoked else ""
+        self.status_var.set(f"Password updated live{note}. Visitors must use the new password.")
 
     def check_for_updates_async(self):
         threading.Thread(target=self._update_check_worker, daemon=True).start()
@@ -1619,19 +3055,19 @@ class App:
             child.destroy()
         urgent = release.get("critical") or (release.get("min_version") and version_tuple(APP_VERSION) < version_tuple(release["min_version"]))
         title = f"Please update to keep sharing safely (version {release['version']})" if urgent else f"A new version ({release['version']}) is available."
-        ttk.Label(self.update_banner, text=title, font=("TkDefaultFont", 11, "bold"), wraplength=560).pack(anchor="w")
+        self._register_wrap(ttk.Label(self.update_banner, text=title, font=("TkDefaultFont", 11, "bold")), 120).pack(anchor="w")
         if release.get("notes"):
-            notes = tk.Text(self.update_banner, height=5, width=64, wrap="word")
+            notes = tk.Text(self.update_banner, height=5, wrap="word", fg=self._text_fg, bg=self._text_bg, relief="flat")
             notes.insert("1.0", "What's new:\n" + release["notes"][:1500])
             notes.config(state="disabled")
             notes.pack(fill="x", pady=(6, 6))
         buttons = ttk.Frame(self.update_banner)
         buttons.pack(anchor="e")
-        ttk.Button(buttons, text="Update now", command=self.update_now).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Update now", style="Accent.TButton", command=self.update_now).pack(side="left", padx=(0, 6))
         if not release.get("critical"):
             ttk.Button(buttons, text="Remind me later", command=self.hide_update_banner).pack(side="left", padx=(0, 6))
             ttk.Button(buttons, text="Skip this version", command=self.skip_update).pack(side="left")
-        self.update_banner.pack(fill="x", pady=(0, 12), before=self.choose_button)
+        self.update_banner.pack(fill="x", pady=(0, 12))
 
     def hide_update_banner(self):
         self.update_banner.pack_forget()
@@ -1689,10 +3125,44 @@ class App:
             return
         messagebox.showwarning("Update rolled back", f"Version {bad} did not start properly, so Folder Share went back to version {old}.\n\nYour settings are unchanged. Details were saved to the log:\n{LOG_PATH}")
 
+    def toggle_launcher(self):
+        if launcher_installed():
+            self.remove_launcher()
+        else:
+            try:
+                self.command_path = install_sharer_command()
+                self.launcher_btn.config(text=f"Remove '{LAUNCH_COMMAND}' command")
+                messagebox.showinfo("Quick launch ready", f"Open a new terminal and type: {LAUNCH_COMMAND}\n\nLauncher: {self.command_path}")
+            except OSError as exc:
+                messagebox.showerror("Could not add command", f"The command could not be added.\n\nDetails: {exc}")
+
     def remove_launcher(self):
-        if messagebox.askyesno("Remove command", f"Remove the '{LAUNCH_COMMAND}' command and the lines it added to your shell startup files?"):
+        if messagebox.askyesno("Remove command", f"Remove the '{LAUNCH_COMMAND}' terminal command?"):
             uninstall_sharer_command()
+            if hasattr(self, "launcher_btn"):
+                self.launcher_btn.config(text=f"Add '{LAUNCH_COMMAND}' command")
             messagebox.showinfo("Removed", "The command was removed. Folder Share still runs with: python3 sharer.py")
+
+    def show_log(self):
+        win = tk.Toplevel(self.window)
+        win.title("Folder Share Log")
+        win.geometry("680x420")
+        win.transient(self.window)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=str(LOG_PATH), foreground="#5c6c82").pack(anchor="w", pady=(0, 6))
+        text = tk.Text(frame, wrap="word", fg=self._text_fg, bg=self._text_bg)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        try:
+            content = LOG_PATH.read_text(encoding="utf-8", errors="replace")[-20000:] if LOG_PATH.exists() else "No log entries yet."
+        except OSError as exc:
+            content = f"Could not read log: {exc}"
+        text.insert("1.0", content)
+        text.see("end")
+        text.config(state="disabled")
 
     def toggle_password(self):
         showing = self.password_entry.cget("show") == ""
@@ -1701,13 +3171,17 @@ class App:
 
     def generate_password(self):
         alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        self.password_var.set("-".join("".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(4)))
+        new_pw = "-".join("".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(4))
+        self.password_var.set(new_pw)
         self.password_entry.config(show="")
         self.show_password_button.config(text="Hide")
+        if self.share_state:
+            self.apply_password()
 
     def _copy(self, text: str, done: str):
         self.window.clipboard_clear()
         self.window.clipboard_append(text)
+        self.window.update()
         self.status_var.set(done)
 
     def copy_password(self):
@@ -1715,8 +3189,12 @@ class App:
             self._copy(self.password_var.get(), "Password copied.")
 
     def _share_link(self) -> str:
-        link = self.public_url or self.url_var.get()
-        return link if link.startswith("http") else ""
+        if self.public_url:
+            return self.public_url
+        current = self.url_var.get()
+        if current.startswith("http"):
+            return current
+        return self.lan_url if self.lan_url.startswith("http") else ""
 
     def copy_link(self):
         if self._share_link():
@@ -1729,6 +3207,25 @@ class App:
             self._copy(f"Open this link: {self._share_link()} and use this password: {self.password}", "Message copied. Send it only to someone you trust.")
         else:
             self.status_var.set("Start sharing first; then you can copy a ready-to-send message.")
+
+    def open_in_browser(self):
+        link = self._share_link()
+        if not link:
+            self.status_var.set("Start sharing first; the link will appear here.")
+            return
+        import webbrowser
+        webbrowser.open(link)
+
+    def rotate_tunnel(self):
+        if not self.server or not self.public_var.get():
+            return
+        self.tunnel_retry_count = 0
+        self.status_var.set("Creating a fresh encrypted internet link…")
+        self.url_var.set("Starting new encrypted internet link…")
+        self.progress.start(12)
+        if not self.cloudflared_path:
+            self.cloudflared_path = find_cloudflared()
+        self._start_tunnel(self.server_port, self.cloudflared_path)
 
     def _show_version_notice(self):
         notice = tk.Toplevel(self.window)
@@ -1756,7 +3253,7 @@ class App:
         if self.command_notice_shown:
             return
         self.command_notice_shown = True
-        agreed = messagebox.askyesno("Add a quick-launch command?", f"Folder Share can add a '{LAUNCH_COMMAND}' command, so you can start it by typing '{LAUNCH_COMMAND}' in a terminal.\n\nThis creates a small launcher file and adds its folder to your PATH (on macOS/Linux it edits your shell startup files; on Windows it changes your user PATH). You can remove it later from this window.\n\nAdd the command?", default="no")
+        agreed = messagebox.askyesno("Add a quick-launch command?", f"Folder Share can add a '{LAUNCH_COMMAND}' command, so you can start it by typing '{LAUNCH_COMMAND}' in a terminal.\n\nYou can remove it later from this window.\n\nAdd the command?", default="no")
         try:
             COMMAND_NOTICE_DISMISSED_PATH.write_text(str(Path(__file__).resolve()) + "\n", encoding="utf-8")
         except OSError:
@@ -1764,6 +3261,8 @@ class App:
         if agreed:
             try:
                 self.command_path = install_sharer_command()
+                if hasattr(self, "launcher_btn"):
+                    self.launcher_btn.config(text=f"Remove '{LAUNCH_COMMAND}' command")
                 messagebox.showinfo("Quick launch ready", f"Open a new terminal and type: {LAUNCH_COMMAND}\n\nLauncher: {self.command_path}")
             except OSError as exc:
                 messagebox.showerror("Could not add the command", f"The command could not be added.\n\nDetails: {exc}")
@@ -1798,8 +3297,8 @@ class App:
         table = ttk.Frame(window)
         table.pack(fill="both", expand=True, padx=16)
         self.device_tree = ttk.Treeview(table, columns=columns, show="headings", height=9, selectmode="extended")
-        headings = {"nickname":"Nickname", "status":"Status", "connected":"Connected", "last_seen":"Last seen", "address":"Network address"}
-        widths = {"nickname":170, "status":90, "connected":150, "last_seen":150, "address":120}
+        headings = {"nickname": "Nickname", "status": "Status", "connected": "Connected", "last_seen": "Last seen", "address": "Network address"}
+        widths = {"nickname": 170, "status": 90, "connected": 150, "last_seen": 150, "address": 120}
         for column in columns:
             self.device_tree.heading(column, text=headings[column])
             self.device_tree.column(column, width=widths[column], anchor="w")
@@ -1880,6 +3379,7 @@ class App:
             messagebox.showerror("Invalid password", "The password cannot contain line breaks.")
             return
         self.password = password
+        self._on_password_edit()
         self.choose_button.config(state="disabled")
         self.start_button.config(state="disabled")
         self.stop_button.config(state="disabled")
@@ -1901,8 +3401,17 @@ class App:
         self.progress.stop()
         self.choose_button.config(state="normal")
         self.start_button.config(state="normal" if self.folder else "disabled")
-        self.status_var.set("Setup did not finish. Nothing is being shared.")
-        messagebox.showerror("Automatic setup could not finish", "I could not finish the secure setup.\n\nCheck your internet connection and try again.\n\nDetails: " + details)
+        self.status_var.set("Internet setup did not finish. Nothing is being shared.")
+        switch_offline = messagebox.askyesno(
+            "Internet setup could not finish",
+            "I could not prepare the internet link (no internet connection or download blocked).\n\n"
+            f"Details: {details}\n\n"
+            "Would you like to switch to Offline / Same Wi-Fi mode and start sharing locally right now?",
+        )
+        if switch_offline:
+            self.mode_var.set("offline")
+            self._on_mode_change()
+            self.start()
 
     def _start_server(self, cloudflared_path: str | None):
         if not self.folder:
@@ -1925,26 +3434,41 @@ class App:
             messagebox.showerror("Could not start", f"The server could not start.\n\n{exc}")
             return
         port = self.server.server_address[1]
-        lan_url = f"http://{local_ip()}:{port}/"
+        ips = local_ips()
+        primary_ip = ips[0] if ips else "127.0.0.1"
+        lan_url = f"http://{primary_ip}:{port}/"
+        extra_urls = [f"http://{ip}:{port}/" for ip in ips[1:3]]
         lan_enabled = self.bind_host == "0.0.0.0"
         self.server_port = port
         self.cloudflared_path = cloudflared_path
         self.tunnel_retry_count = 0
-        self.local_url_var.set(("Same Wi‑Fi: " + lan_url) if lan_enabled else "")
+        self.lan_url = lan_url if lan_enabled else ""
+        if lan_enabled:
+            extra_note = f" (also: {', '.join(extra_urls)})" if extra_urls else ""
+            self.local_url_var.set(f"Same Wi‑Fi / Hotspot: {lan_url}{extra_note}")
+        else:
+            self.local_url_var.set("")
+        self.stop_button.config(state="normal")
+        self.devices_button.config(state="normal")
+        self.open_browser_button.config(state="normal")
+        self.refresh_devices()
+        self._start_device_polling()
         if self.public_var.get() and cloudflared_path:
+            self.new_link_button.config(state="normal")
+            self.qr_button.config(state="normal" if lan_enabled else "disabled")
             self.url_var.set("Starting encrypted internet link…")
-            self.password_label.config(text="Password is set and will not be displayed here.")
+            self.password_label.config(text="Password is active and hidden.")
             self.status_var.set("Starting a secure HTTPS tunnel. Keep this window open…")
             self._start_tunnel(port, cloudflared_path)
         else:
+            self.progress.stop()
             self.url_var.set(lan_url)
-            self.password_label.config(text="Password is set and will not be displayed here.")
-            self.status_var.set("Local sharing is active. Enable the encrypted HTTPS link for internet access.")
-        self.progress.stop()
-        self.stop_button.config(state="normal")
-        self.devices_button.config(state="normal")
-        self.refresh_devices()
-        self._start_device_polling()
+            self.qr_button.config(state="normal")
+            self.password_label.config(text="Password is active and hidden.")
+            if ips:
+                self.status_var.set("Offline / Same Wi‑Fi sharing is active. Share the link or QR code with someone on your Wi‑Fi or hotspot.")
+            else:
+                self.status_var.set("⚠ No Wi‑Fi or LAN connection detected (showing 127.0.0.1 only). Connect to Wi‑Fi or turn on a hotspot so other devices can reach this folder.")
 
     def stop(self):
         self.tunnel_generation += 1  # cancels pending reconnects and timeouts
@@ -1970,37 +3494,50 @@ class App:
         self.url_var.set("Server is stopped")
         self.local_url_var.set("")
         self.public_url = ""
+        self.lan_url = ""
         self.password_label.config(text="Password is hidden")
         self.qr_button.config(state="disabled")
+        self.open_browser_button.config(state="disabled")
+        self.new_link_button.config(state="disabled")
+        self.apply_pw_button.config(state="disabled")
         self.progress.stop()
         self.status_var.set("Sharing has stopped. Your folder is no longer available over the network.")
         self.choose_button.config(state="normal")
         self.start_button.config(state="normal" if self.folder else "disabled")
         self.stop_button.config(state="disabled")
+        self._on_password_edit()
         if self.pending_release:
             self._show_update_banner(self.pending_release)
 
     def close(self):
+        if getattr(self, "_pump_job", None) is not None:
+            try:
+                self.window.after_cancel(self._pump_job)
+            except tk.TclError:
+                pass
+            self._pump_job = None
         self.stop()
         self.window.destroy()
 
     def show_qr(self):
-        if not self.public_url:
-            messagebox.showinfo("QR code not ready", "Start sharing and wait until the internet link appears.")
+        link = self._share_link()
+        if not link:
+            messagebox.showinfo("QR code not ready", "Start sharing and wait until a sharing link appears.")
             return
         include = bool(self.qr_password_var.get())
         if include and not messagebox.askyesno("Include the password?", "Anyone who scans this QR code gets the link AND the password.\n\nOnly continue if you are showing it in person to someone you trust.", default="no"):
             return
         self._qr_has_password = include
+        self._qr_link_shown = link
         self.qr_button.config(state="disabled")
         self.status_var.set("Preparing the QR code…")
-        threading.Thread(target=self._qr_worker, args=(include, self.public_url, self.password), daemon=True).start()
+        threading.Thread(target=self._qr_worker, args=(include, link, self.password), daemon=True).start()
 
     def _qr_worker(self, include_password: bool, url: str, password: str):
         try:
             payload = f"{url}\nPassword: {password}" if include_password else url
             image_path = make_qr_image(payload, CLOUDFLARED_DIR / "folder-share-qr.png")
-            self.ui(self._display_qr, image_path)
+            self.ui(self._display_qr, image_path, payload)
         except Exception as exc:
             self.ui(self._qr_failed, str(exc))
 
@@ -2009,39 +3546,60 @@ class App:
         self.status_var.set("The QR code could not be created.")
         messagebox.showerror("Could not create QR code", "The QR setup could not finish.\n\n" + details)
 
-    def _display_qr(self, image_path: Path):
+    def _display_qr(self, image_path: Path, payload: str = ""):
+        image = None
         try:
             image = tk.PhotoImage(file=str(image_path))
-        except Exception as exc:
-            self._qr_failed(str(exc))
-            return
+        except Exception:
+            try:
+                ppm_path = image_path.with_suffix(".ppm")
+                matrix = _QrEncoder.encode(payload or self._share_link())
+                _write_qr_ppm(matrix, ppm_path, scale=6, border=4)
+                image = tk.PhotoImage(file=str(ppm_path))
+            except Exception as exc:
+                self._qr_failed(str(exc))
+                return
         self.qr_button.config(state="normal")
         self.status_var.set("QR code ready. Only show it to someone you trust.")
         qr_window = tk.Toplevel(self.window)
         qr_window.title("Scan to receive sharing details")
         qr_window.transient(self.window)
-        ttk.Label(qr_window, text=("Scan this only with someone you trust.\nIt contains the link and the password." if getattr(self, "_qr_has_password", False) else "Scan this to open the link.\nThe password is not included.")).pack(padx=18, pady=(18, 8))
+        ttk.Label(qr_window, text=("Scan this only with someone you trust.\nIt contains the link and the password." if getattr(self, "_qr_has_password", False) else "Scan this to open the link.\nThe password is not included."), justify="center").pack(padx=18, pady=(18, 8))
         label = ttk.Label(qr_window, image=image)
         label.image = image
         label.pack(padx=18, pady=8)
-        ttk.Label(qr_window, text=self.public_url, wraplength=420).pack(padx=18, pady=(0, 18))
+        link_shown = getattr(self, "_qr_link_shown", self._share_link())
+        ttk.Label(qr_window, text=link_shown, wraplength=420, justify="center").pack(padx=18, pady=(0, 8))
+        btn_row = ttk.Frame(qr_window)
+        btn_row.pack(pady=(0, 16))
+        ttk.Button(btn_row, text="Copy link", command=lambda: self._copy(link_shown, "Link copied.")).pack(side="left", padx=(0, 8))
+        def save_qr():
+            dest = filedialog.asksaveasfilename(parent=qr_window, title="Save QR image", defaultextension=".png", initialfile="folder-share-qr.png", filetypes=[("PNG image", "*.png")])
+            if dest:
+                shutil.copy2(image_path, dest)
+        ttk.Button(btn_row, text="Save PNG…", command=save_qr).pack(side="left")
 
     def _start_tunnel(self, port: int, cloudflared_path: str | None):
         self.tunnel_generation += 1
         generation = self.tunnel_generation
         self.public_url = ""
+        self.tunnel_logs = []
+        self.qr_button.config(state="normal" if self.local_url_var.get() else "disabled")
         old = self.tunnel_process
         if old and old.poll() is None:
-            old.terminate()
+            try:
+                old.terminate()
+            except OSError:
+                pass
         try:
-            tunnel_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "bufsize": 1}
+            tunnel_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1}
             if os.name == "nt":
                 tunnel_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             self.tunnel_process = subprocess.Popen([cloudflared_path or "cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"], **tunnel_kwargs)
         except OSError as exc:
-            self.stop()
-            messagebox.showerror("Could not start the internet link", "Folder Share could not start its secure internet component.\n\nWhat to do: antivirus or firewall software often blocks it. See the README troubleshooting section, or turn off the internet link to share on the same Wi-Fi only.\n\nDetails: " + str(exc))
+            self._handle_tunnel_failure(f"Could not launch cloudflared: {exc}")
             return
+        self.progress.start(12)
         threading.Thread(target=self._read_tunnel_output, args=(self.tunnel_process,), daemon=True).start()
         self.window.after(30000, self._tunnel_timeout, generation)
 
@@ -2049,6 +3607,11 @@ class App:
         announced = False
         try:
             for line in process.stdout:  # keep draining for the whole life of the process so its pipe never fills up
+                clean = line.strip()
+                if clean:
+                    self.tunnel_logs.append(clean)
+                    if len(self.tunnel_logs) > 25:
+                        self.tunnel_logs.pop(0)
                 if not announced:
                     # cloudflared prints a Cloudflare terms URL before the real
                     # tunnel URL. Only accept the generated Quick Tunnel hostname.
@@ -2067,59 +3630,111 @@ class App:
             self.public_url = url
             self.url_var.set(url)
             self.qr_button.config(state="normal")
-            self.status_var.set(("Reconnected. The link has changed, so send the new one. " if reconnected else "") + "Encrypted internet sharing is active. Give the link and your password to someone you trust.")
+            self.progress.stop()
+            self.status_var.set(("⚠ Tunnel recovered with a new link — share the updated link. " if reconnected else "") + "Encrypted internet sharing is active.")
 
     def _tunnel_ended(self, process, announced: bool):
         if not self.server or process is not self.tunnel_process:
             return  # stopped on purpose, or already replaced
+        detail = self.tunnel_logs[-1] if self.tunnel_logs else "tunnel process exited unexpectedly"
         if announced:
-            self._tunnel_lost()
+            self._handle_tunnel_failure(f"The active tunnel disconnected ({detail}).")
         else:
-            self._tunnel_failed()
+            self._handle_tunnel_failure(f"Tunnel startup failed ({detail}).")
 
-    def _tunnel_lost(self):
-        self.public_url = ""
-        self.qr_button.config(state="disabled")
-        if self.tunnel_retry_count >= 3:
-            self.url_var.set("⚠ Link lost")
-            self.status_var.set("The internet link was lost and could not be restored. Press Stop sharing, then Start again to get a new link.")
+    def _tunnel_timeout(self, generation: int):
+        if self.server and generation == self.tunnel_generation and not self.public_url and self.tunnel_process:
+            try:
+                self.tunnel_process.terminate()
+            except OSError:
+                pass
+            self._handle_tunnel_failure("Tunnel timed out after 30 seconds.")
+
+    def _handle_tunnel_failure(self, reason: str):
+        if not self.server:
             return
-        delay = (2, 5, 10)[self.tunnel_retry_count]
-        self.tunnel_retry_count += 1
-        self.url_var.set("⚠ Link lost. Reconnecting…")
-        self.status_var.set(f"Reconnecting (try {self.tunnel_retry_count} of 3). The link may change.")
-        self.window.after(delay * 1000, self._reconnect_tunnel, self.tunnel_generation)
+        self.public_url = ""
+        self.qr_button.config(state="normal" if self.local_url_var.get() else "disabled")
+        _safe_print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Tunnel error: {reason}", file=sys.stderr)
+        delays = (0, 2, 5, 10, 15)
+        if self.tunnel_retry_count < len(delays):
+            delay = delays[self.tunnel_retry_count]
+            self.tunnel_retry_count += 1
+            self.url_var.set("⚠ Tunnel interrupted — creating a new link…")
+            when = "immediately" if delay == 0 else f"in {delay}s"
+            self.status_var.set(f"{reason} Making a new tunnel {when} (attempt {self.tunnel_retry_count} of {len(delays)})…")
+            self.progress.start(12)
+            self.window.after(max(150, delay * 1000), self._reconnect_tunnel, self.tunnel_generation)
+            return
+        self.progress.stop()
+        self.url_var.set("⚠ Internet tunnel unavailable — press New link to retry")
+        self.status_var.set(f"Tunnel failed after {len(delays)} attempts: {reason}")
+        lan_hint = "\n\nLocal same-Wi-Fi sharing is still active." if self.local_url_var.get() else "\n\nYou can press 'New link' to try again or enable same-Wi-Fi sharing."
+        messagebox.showwarning(
+            "Internet link interrupted",
+            f"The encrypted internet tunnel could not stay connected.\n\nReason: {reason}{lan_hint}",
+        )
 
     def _reconnect_tunnel(self, generation: int):
         if self.server and generation == self.tunnel_generation:
             self._start_tunnel(self.server_port, self.cloudflared_path)
 
-    def _tunnel_timeout(self, generation: int):
-        if self.server and generation == self.tunnel_generation and not self.public_url and self.tunnel_process:
-            self._tunnel_failed(timed_out=True)
 
-    def _tunnel_failed(self, timed_out: bool = False):
-        if self.server:
-            reason = "took longer than 30 seconds to start" if timed_out else "could not be created"
-            self.status_var.set("The secure internet link could not be created. Sharing was stopped.")
-            self.stop()
-            messagebox.showerror("Internet link failed", f"The internet link {reason}.\n\nWhat to do: check your internet connection, then press Start again. If it keeps failing, antivirus or firewall software may be blocking the secure component (see the README troubleshooting), or you can turn off the internet link and share on the same Wi-Fi only.")
+def _handle_cli_flags() -> bool:
+    """Handle non-GUI CLI flags. Returns True if the process should exit now."""
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        _safe_print(
+            f"{APP_TITLE} v{APP_VERSION}\n\n"
+            "Usage: sharer.py [options]\n"
+            "  --foreground, --no-detach  Keep running attached to this terminal\n"
+            "  --install                  Install the 'sharer' terminal command\n"
+            "  --uninstall                Remove the 'sharer' command and any old desktop entry\n"
+            "  -v, --version              Show version and exit\n"
+            "  -h, --help                 Show this help message and exit"
+        )
+        return True
+    if "-v" in args or "--version" in args:
+        _safe_print(f"{APP_TITLE} {APP_VERSION}")
+        return True
+    if "--install" in args:
+        path = install_sharer_command()
+        _safe_print(f"Installed '{LAUNCH_COMMAND}' launcher: {path}")
+        return True
+    if "--uninstall" in args:
+        uninstall_sharer_command()
+        _safe_print(f"Removed '{LAUNCH_COMMAND}' launcher and desktop shortcut.")
+        return True
+    return False
+
+
+def _enable_windows_dpi_awareness() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                import ctypes
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
+    if _handle_cli_flags():
+        raise SystemExit(0)
     detach_from_terminal()
     if startup_update_guard():
         restart_app()  # the new version failed to start, so the previous one was restored
     if tk is None:
-        print("The graphical interface needs Python Tkinter, but it is not installed.")
-        print("Ubuntu/Debian: sudo apt install python3-tk")
-        print("Fedora: sudo dnf install python3-tkinter")
-        print("Windows and macOS: reinstall Python from python.org and include Tk/Tcl.")
+        _safe_print("The graphical interface needs Python Tkinter, but it is not installed.")
+        _, instructions = _tkinter_install_plan()
+        _safe_print(instructions)
+        _show_missing_tk_alert(f"The graphical interface needs Python Tkinter.\n\n{instructions}")
         sys.exit(1)
-    root = tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.15)
-    except tk.TclError:
-        pass
+    _ensure_gui_session()
+    _enable_windows_dpi_awareness()
+    root = tk.Tk(className="FriendlyFolderShare")
     App(root)
     root.mainloop()

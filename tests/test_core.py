@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -294,6 +295,157 @@ class DevicePanelTests(unittest.TestCase):
         self.assertEqual([token for token, _ in state.devices()], before)
         self.assertTrue(state.revoke_session(first))
         self.assertEqual([token for token, _ in state.devices()], [second])
+
+
+class CrossPlatformAndNewFeatureTests(unittest.TestCase):
+    def test_cloudflared_asset_matrix(self):
+        cases = [
+            ("Windows", "AMD64", ("cloudflared-windows-amd64.exe", "cloudflared.exe")),
+            ("Windows", "ARM64", ("cloudflared-windows-amd64.exe", "cloudflared.exe")),
+            ("Windows", "x86", ("cloudflared-windows-386.exe", "cloudflared.exe")),
+            ("Darwin", "arm64", ("cloudflared-darwin-arm64.tgz", "cloudflared")),
+            ("Darwin", "x86_64", ("cloudflared-darwin-amd64.tgz", "cloudflared")),
+            ("Linux", "x86_64", ("cloudflared-linux-amd64", "cloudflared")),
+            ("Linux", "aarch64", ("cloudflared-linux-arm64", "cloudflared")),
+            ("Linux", "armv7l", ("cloudflared-linux-arm", "cloudflared")),
+            ("Linux", "i686", ("cloudflared-linux-386", "cloudflared")),
+        ]
+        for sys_name, machine, expected in cases:
+            with mock.patch.object(sharer.platform, "system", return_value=sys_name), \
+                 mock.patch.object(sharer.platform, "machine", return_value=machine):
+                self.assertEqual(sharer.cloudflared_asset_name(), expected)
+
+    def test_tkinter_install_plans_for_major_distros(self):
+        for tool, pkg_hint in [
+            ("pacman", "tk"),
+            ("apt-get", "python3-tk"),
+            ("dnf", "python3-tkinter"),
+            ("zypper", "python3-tk"),
+            ("apk", "python3-tkinter"),
+        ]:
+            def fake_which(name, active=tool):
+                return f"/usr/bin/{name}" if name in {active, "sudo"} else None
+
+            with mock.patch.object(sharer.platform, "system", return_value="Linux"), \
+                 mock.patch.object(sharer, "_read_os_release", return_value={}), \
+                 mock.patch.object(sharer.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(sharer.os, "geteuid", return_value=1000, create=True), \
+                 mock.patch.object(sharer.sys, "stdin") as fake_stdin:
+                fake_stdin.isatty.return_value = True
+                cmds, instructions = sharer._tkinter_install_plan()
+                self.assertTrue(cmds, f"Expected install commands for {tool}")
+                self.assertTrue(any(pkg_hint in part for cmd in cmds for part in cmd))
+                self.assertIn(pkg_hint, instructions)
+
+    def test_pure_python_qr_image_writes_valid_png(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "qr.png"
+            sharer.make_qr_image("https://demo-url.trycloudflare.com/\nPassword: abcde-fghij-klmno-pqrst", out)
+            data = out.read_bytes()
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(data), 300)
+
+    def test_live_password_update_revokes_existing_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = sharer.ShareState(Path(directory), "initial-password-123")
+            tok = state.new_session("127.0.0.1", "test")
+            state.set_nickname(tok, "Phone")
+            self.assertTrue(state.valid_session(tok))
+            revoked = state.update_password("updated-password-456")
+            self.assertEqual(revoked, 1)
+            self.assertFalse(state.valid_session(tok))
+            self.assertFalse(state.authenticate("initial-password-123"))
+            self.assertTrue(state.authenticate("updated-password-456"))
+
+    def test_resumable_upload_status_empty_upload_and_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "note.txt").write_text("hello preview", encoding="utf-8")
+            (root / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8")
+            state = sharer.ShareState(root, "strong-password-123")
+            server = sharer.ReusableServer(("127.0.0.1", 0), sharer.FolderHandler)
+            server.share_state = state
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                def req(method, path, body=None, headers=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    hdrs = dict(resp.getheaders())
+                    conn.close()
+                    return resp.status, hdrs, data
+
+                # Sign in without nickname -> PUT /upload_chunk must return JSON 403
+                _, hdrs, _ = req("POST", "/login", "password=strong-password-123", {"Content-Type": "application/x-www-form-urlencoded"})
+                cookie = hdrs["Set-Cookie"].split(";")[0]
+                st, _, data = req("PUT", "/upload_chunk?path=&name=a.txt&upload_id=abcdefghijklmnop&offset=0&total=5", b"hello", {"Cookie": cookie, "Content-Length": "5"})
+                self.assertEqual(st, 403)
+                self.assertEqual(json.loads(data)["error"], "Please choose a nickname before continuing.")
+
+                # Set nickname
+                req("POST", "/nickname", "nickname=Tester", {"Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
+
+                # Partial upload, then check /upload_status and resume remaining bytes
+                uid = "resume_test_id_123456"
+                st, _, _ = req("PUT", f"/upload_chunk?path=&name=big.bin&upload_id={uid}&offset=0&total=10", b"12345", {"Cookie": cookie, "Content-Length": "5"})
+                self.assertEqual(st, 200)
+                st, _, status_body = req("GET", f"/upload_status?upload_id={uid}&path=&name=big.bin&total=10", headers={"Cookie": cookie})
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(status_body)["offset"], 5)
+                st, _, done_body = req("PUT", f"/upload_chunk?path=&name=big.bin&upload_id={uid}&offset=5&total=10", b"67890", {"Cookie": cookie, "Content-Length": "5"})
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(done_body)["complete"])
+                self.assertEqual((root / "big.bin").read_bytes(), b"1234567890")
+
+                # 0-byte upload succeeds
+                st, _, empty_body = req("PUT", "/upload_chunk?path=&name=empty.txt&upload_id=empty_file_id_12345&offset=0&total=0", b"", {"Cookie": cookie, "Content-Length": "0"})
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(empty_body)["complete"])
+                self.assertEqual((root / "empty.txt").read_bytes(), b"")
+
+                # Safe preview works for .txt, refuses .html
+                st, phdrs, pdata = req("GET", "/preview?path=note.txt", headers={"Cookie": cookie})
+                self.assertEqual(st, 200)
+                self.assertEqual(pdata, b"hello preview")
+                self.assertIn("sandbox", phdrs["Content-Security-Policy"])
+                st, _, _ = req("GET", "/preview?path=page.html", headers={"Cookie": cookie})
+                self.assertEqual(st, 415)
+
+                # Favicon serves SVG
+                st, fhdrs, _ = req("GET", "/favicon.ico")
+                self.assertEqual(st, 200)
+                self.assertIn("svg", fhdrs["Content-Type"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_offline_local_ips_finds_lan_without_internet_route(self):
+        sample_ip_out = "2: wlan0    inet 192.168.43.10/24 brd 192.168.43.255 scope global dynamic wlan0\\n"
+        with mock.patch.object(sharer.socket, "socket", side_effect=OSError("no route")), \
+             mock.patch.object(sharer.socket, "getaddrinfo", return_value=[]), \
+             mock.patch.object(sharer.platform, "system", return_value="Linux"), \
+             mock.patch.object(sharer.shutil, "which", return_value="/usr/sbin/ip"), \
+             mock.patch.object(sharer.subprocess, "check_output", return_value=sample_ip_out):
+            self.assertEqual(sharer.local_ips(), ["192.168.43.10"])
+            self.assertEqual(sharer.local_ip(), "192.168.43.10")
+
+    def test_install_sharer_command_does_not_create_desktop_shortcut(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            data_home = home / ".local" / "share"
+            desktop = data_home / "applications" / "friendly-folder-share.desktop"
+            icon = data_home / "icons" / "hicolor" / "scalable" / "apps" / "friendly-folder-share.svg"
+            desktop.parent.mkdir(parents=True, exist_ok=True)
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            desktop.write_text("dummy", encoding="utf-8")
+            icon.write_text("dummy", encoding="utf-8")
+            with mock.patch.object(sharer.Path, "home", return_value=home), \
+                 mock.patch.dict(sharer.os.environ, {"XDG_DATA_HOME": str(data_home), "SHELL": "/bin/bash"}):
+                sharer.install_sharer_command()
+                self.assertFalse(desktop.exists())
+                self.assertFalse(icon.exists())
 
 
 if __name__ == "__main__":

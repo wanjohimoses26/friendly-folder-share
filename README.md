@@ -4,9 +4,11 @@ Share one folder from your computer with friends: they open a link, type a passw
 
 ## Install and run
 
-1. Install **Python 3.9 or newer** from [python.org](https://www.python.org/downloads/) (Windows: tick "Add Python to PATH"; Linux: `sudo apt install python3 python3-tk`).
+1. Install **Python 3.9 or newer** from [python.org](https://www.python.org/downloads/) (Windows: tick "Add Python to PATH"; macOS: python.org installer or Homebrew; Linux: `sharer.py` automatically offers to install Tkinter on Debian/Ubuntu, Fedora/RHEL, Arch/Manjaro, openSUSE, Alpine, and Void).
 2. Download [`sharer.py`](https://github.com/wanjohimoses26/friendly-folder-share/releases/latest/download/sharer.py).
 3. Run it: **Windows** `python sharer.py` · **macOS/Linux** `python3 sharer.py`.
+   - Optional quick-launch terminal command: `python3 sharer.py --install` (remove with `--uninstall`).
+   - Run attached to terminal for debugging: `python3 sharer.py --foreground`.
 
 _Screenshot placeholders: `docs/main-window.png`, `docs/web-page.png`._
 

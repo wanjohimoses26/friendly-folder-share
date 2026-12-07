@@ -7,6 +7,22 @@ app show a stronger "please update" message (those lines are hidden from the not
 
 ## [Unreleased]
 
+### Fixed
+- Cross-platform setup & OS support: automatic Tkinter setup now supports Arch/Manjaro (`pacman -S tk`), Fedora/RHEL (`dnf`/`yum`), Debian/Ubuntu (`apt-get update` + `python3-tk`), openSUSE (`zypper`), Alpine (`apk`), Void (`xbps-install`), and Homebrew macOS (`python-tk`), with graphical `pkexec` elevation when launched outside a terminal.
+- Windows reliability: safe handling when launched via `pythonw.exe` without a console, Per-Monitor DPI sharpness, `WM_SETTINGCHANGE` PATH broadcast for the `sharer` command, UTF-8 decoding for `cloudflared` output, and ARM64/32-bit `cloudflared` asset mapping.
+- macOS reliability: SSL certificate fallback for python.org builds, Homebrew/local `cloudflared` path discovery, and cleaner shell startup updates without creating unused config files.
+- Setup & updater reliability: system-installed `cloudflared` no longer triggers setup on every launch; setup offers an **Offline (same Wi-Fi / hotspot)** option that stays skipped across launches; `pending-update.json` is confirmed even when setup runs; offline `local_ips()` / `local_ip()` discovery finds Wi-Fi, hotspot, and LAN addresses even with no internet or gateway; QR codes now work in offline/LAN mode too.
+- Desktop launcher: removed automatic creation of Linux `.desktop` / dummy icon files that broke or looked broken across desktop environments, and `uninstall_sharer_command` / `install_sharer_command` cleans up any leftover `.desktop` entry.
+- Tunnel resilience: if a tunnel fails to start or disconnects mid-session, the sharing server stays online, clearly notifies the owner, and immediately creates a new tunnel (up to 5 automatic attempts plus a manual "New link" button).
+- Uploads: brief disconnections no longer restart uploads from zero — clients query `/upload_status` to auto-resume partial files, retry automatically when back online, re-enable controls and refresh the file list on completion, and support 0-byte files and drag-and-drop.
+- Desktop window chrome & sizing: single native OS window frame, screen-clamped adaptive sizing, scrollable main layout with dynamic text wrapping, and Linux `clam` ttk theme.
+
+### Added
+- Built-in zero-dependency pure-Python QR code generator (works on every OS with no `pip install` needed), with "Copy link" and "Save PNG…" buttons.
+- Live password change while sharing: edit or generate a new password and apply it immediately without restarting the server (existing visitor sessions are signed out cleanly).
+- Modern adaptive web UI with automatic light/dark mode, clickable breadcrumbs, sorting (Name/Size/Modified), drag-and-drop uploads, in-page file preview modal, and a clean `☰` dropdown menu beside each file/folder instead of cluttered row buttons.
+- Desktop conveniences: clear Internet vs. Offline/Same-Wi-Fi sharing mode switch, "Open in browser", "New link", "View log", and CLI flags (`--install`, `--uninstall`, `--foreground`, `--version`, `--help`).
+
 ## [2.6.5] - 2026-11-19
 
 ### Fixed
